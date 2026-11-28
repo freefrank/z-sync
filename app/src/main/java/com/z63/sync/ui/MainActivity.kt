@@ -34,6 +34,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import com.z63.sync.App
+import com.z63.sync.sync.SyncService
 
 class MainActivity : ComponentActivity() {
 
@@ -44,6 +45,10 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         requestBasePermissions()
+        // If the system killed the service without restarting it, resume what the user had running.
+        SyncService.wanted(this)?.let { action ->
+            if (!App.instance.engine.isRunning) SyncService.start(this, action)
+        }
         setContent {
             ZTheme { Root(this) }
         }
