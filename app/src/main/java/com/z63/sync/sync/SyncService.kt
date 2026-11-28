@@ -31,7 +31,7 @@ class SyncService : LifecycleService() {
         // The system re-creates a killed sticky service but does not always deliver
         // onStartCommand afterwards; resume from the persisted intent instead of relying on it.
         when (wanted(this)) {
-            ACTION_WATCH -> { LogBook.i("service", "进程被系统重建，恢复常驻同步"); engine.start(watch = true); started = true }
+            ACTION_WATCH -> { LogBook.i("service", "恢复上次未停止的常驻同步"); engine.start(watch = true); started = true }
             ACTION_ONCE -> { engine.start(watch = false); started = true }
         }
         lifecycleScope.launch {
