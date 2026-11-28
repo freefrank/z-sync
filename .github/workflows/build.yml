@@ -1,0 +1,85 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Version
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "name=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=0.0.0-ci.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ZSYNC_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "ZSYNC_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::ZSYNC_KEYSTORE_B64 not set; release APK will be debug-signed"
+          fi
+
+      - name: Test and build
+        env:
+          ZSYNC_KEYSTORE_PASSWORD: ${{ secrets.ZSYNC_KEYSTORE_PASSWORD }}
+          ZSYNC_KEY_ALIAS: ${{ secrets.ZSYNC_KEY_ALIAS }}
+          ZSYNC_KEY_PASSWORD: ${{ secrets.ZSYNC_KEY_PASSWORD }}
+          VERSION_CODE: ${{ github.run_number }}
+          VERSION_NAME: ${{ steps.ver.outputs.name }}
+        run: ./gradlew --no-daemon testDebugUnitTest assembleRelease
+
+      - name: Rename APK
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/release/app-release.apk "out/ZSync-${{ steps.ver.outputs.name }}.apk"
+          sha256sum out/*.apk | tee out/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZSync-${{ steps.ver.outputs.name }}
+          path: out/*
+
+      - name: Release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          v="${{ steps.ver.outputs.name }}"
+          awk -v v="$v" '
+            $0 ~ "^## \[?"v"\]?" {p=1; next}
+            p && /^## / {exit}
+            p {print}
+          ' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "Release $v" > notes.md
+          cat notes.md
+
+      - name: GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: notes.md
+          files: |
+            out/*.apk
+            out/SHA256SUMS.txt

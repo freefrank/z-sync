@@ -1,0 +1,583 @@
+package com.z63.sync.sync
+
+import android.content.Context
+import com.z63.sync.ble.NikonBle
+import com.z63.sync.data.AppSettings
+import com.z63.sync.data.DestinationWriter
+import com.z63.sync.data.FileKind
+import com.z63.sync.data.HistoryDb
+import com.z63.sync.data.Identity
+import com.z63.sync.data.LinkMode
+import com.z63.sync.data.OutputTarget
+import com.z63.sync.data.SettingsRepo
+import com.z63.sync.data.SyncScope
+import com.z63.sync.net.CameraEndpoint
+import com.z63.sync.net.CameraLink
+import com.z63.sync.ptp.InitFailException
+import com.z63.sync.ptp.ObjectInfo
+import com.z63.sync.ptp.Ptp
+import com.z63.sync.ptp.PtpIpClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.min
+
+enum class Phase { IDLE, CONNECTING, PAIRING, SCANNING, TRANSFERRING, WATCHING, RETRY_WAIT, ERROR }
+
+data class Active(val name: String, val size: Long, val done: Long)
+
+data class SyncState(
+    val running: Boolean = false,
+    val watch: Boolean = false,
+    val phase: Phase = Phase.IDLE,
+    val message: String = "未连接",
+    val camera: String? = null,
+    val via: String? = null,
+    val queued: Int = 0,
+    val done: Int = 0,
+    val skipped: Int = 0,
+    val failed: Int = 0,
+    val bytesDone: Long = 0,
+    val bytesQueued: Long = 0,
+    val speed: Long = 0,
+    val connections: Int = 0,
+    val active: List<Active> = emptyList(),
+    val pairingCode: String? = null,
+    val recent: List<String> = emptyList(),
+)
+
+enum class FileStatus { DONE, QUEUED, OLD, FILTERED, FAILED }
+
+data class CamFile(val info: ObjectInfo, val size: Long, val kind: FileKind?, val status: FileStatus)
+
+/**
+ * Owns the whole sync lifecycle and outlives the UI: connect, pair if needed, scan, transfer,
+ * watch for new shots, reconnect with backoff. The activity only observes [state].
+ */
+class SyncEngine(
+    private val ctx: Context,
+    private val settingsRepo: SettingsRepo,
+    private val history: HistoryDb,
+    private val writer: DestinationWriter,
+    private val identity: Identity,
+    private val ble: NikonBle,
+) {
+    private val link = CameraLink(ctx)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var loopJob: Job? = null
+
+    private val _state = MutableStateFlow(SyncState())
+    val state: StateFlow<SyncState> = _state
+    private val _files = MutableStateFlow<List<CamFile>>(emptyList())
+    val files: StateFlow<List<CamFile>> = _files
+
+    @Volatile private var session: CameraSession? = null
+    private val sessionLost = CompletableDeferredHolder()
+    private val hints = Channel<Unit>(Channel.CONFLATED)
+    private var pairingAnswer: CompletableDeferred<Boolean>? = null
+
+    /** Per-camera ObjectInfo cache for the current session (handles are per-session). */
+    private val infoCache = ConcurrentHashMap<Int, ObjectInfo>()
+    private val sizeCache = ConcurrentHashMap<Int, Long>()
+    /** Partially written files keyed by history key, so a dropped link resumes mid-file. */
+    private val partials = ConcurrentHashMap<String, OutputTarget>()
+    private val manual = ConcurrentHashMap.newKeySet<String>()
+
+    private val queueLock = Mutex()
+    private val queue = ArrayDeque<Job2>()
+    private val inFlight = ConcurrentHashMap<String, Active>()
+    private val bytesWindow = ArrayDeque<Pair<Long, Long>>()
+    private val totalBytes = AtomicLong()
+
+    private data class Job2(val info: ObjectInfo, val size: Long, val key: String, val sub: String, val kind: FileKind?)
+
+    // ------------------------------------------------------------------ public API
+
+    fun start(watch: Boolean) {
+        _state.update { it.copy(watch = it.watch || watch) }
+        if (loopJob?.isActive == true) {
+            hints.trySend(Unit)
+            return
+        }
+        _state.update { it.copy(running = true, watch = watch, done = 0, skipped = 0, failed = 0, message = "启动中") }
+        loopJob = scope.launch { runLoop() }
+    }
+
+    fun stop() {
+        pairingAnswer?.complete(false)
+        loopJob?.cancel()
+        loopJob = null
+        scope.launch(Dispatchers.IO) {
+            session?.close()
+            session = null
+            link.release()
+        }
+        partials.values.forEach { it.discardWrite() }
+        partials.clear()
+        _state.update { SyncState(recent = it.recent) }
+    }
+
+    val isRunning get() = loopJob?.isActive == true
+
+    fun resetParallel() = identity.resetParallel()
+
+    fun answerPairing(ok: Boolean) { pairingAnswer?.complete(ok) }
+
+    fun rescan() { hints.trySend(Unit) }
+
+    /** Queue files picked in the browser regardless of the "new only" rule. */
+    fun requestFiles(handles: Collection<Int>) {
+        val cam = session?.cameraId ?: return
+        handles.mapNotNull { infoCache[it] }.forEach { oi ->
+            manual += HistoryDb.key(cam, oi.fileName, sizeCache[oi.handle] ?: oi.compressedSize, oi.captureDate)
+        }
+        hints.trySend(Unit)
+    }
+
+    suspend fun thumbnail(handle: Int): ByteArray? = withContext(Dispatchers.IO) {
+        session?.let { s -> runCatching { s.client.thumb(handle) }.getOrNull() }
+    }
+
+    // ------------------------------------------------------------------ main loop
+
+    private suspend fun runLoop() {
+        var backoff = 2000L
+        try {
+            while (scope.isActive) {
+                val settings = settingsRepo.current()
+                val outcome = runCatching { connectAndSync(settings) }
+                val err = outcome.exceptionOrNull()
+                if (err is CancellationException) throw err
+                closeSession()
+                val watch = _state.value.watch
+                if (err == null) {
+                    backoff = 2000L
+                    if (!watch) {
+                        status(Phase.IDLE, "同步完成")
+                        break
+                    }
+                } else if (err is ReconnectSignal) {
+                    backoff = 1000L
+                } else {
+                    LogBook.w("engine", "连接中断", err)
+                    if (err is InitFailException) {
+                        status(Phase.ERROR, err.message ?: "相机拒绝连接")
+                        backoff = 30_000L
+                    } else {
+                        status(Phase.RETRY_WAIT, "连接中断：${err.message ?: err.javaClass.simpleName}，${backoff / 1000} 秒后重连")
+                    }
+                    if (!watch && _state.value.queued == 0 && err !is InitFailException && attemptsWithoutProgress++ >= 4) {
+                        status(Phase.ERROR, "多次连接失败：${err.message}")
+                        break
+                    }
+                }
+                // Wait for backoff, or a manual retry.
+                withTimeoutOrNull(backoff) { hints.receive() }
+                backoff = min(backoff * 2, 30_000L)
+            }
+        } finally {
+            closeSession()
+            link.release()
+            _state.update { it.copy(running = false, connections = 0, active = emptyList()) }
+        }
+    }
+
+    private var attemptsWithoutProgress = 0
+
+    /** Hotspot mode uses SnapBridge's fixed smart-device identity; STA uses our paired one. */
+    private fun idFor(mode: LinkMode): Pair<ByteArray, String> = when (mode) {
+        LinkMode.STA -> identity.guidBytes to identity.name
+        else -> Identity.AP_GUID to Identity.AP_NAME
+    }
+
+    private suspend fun acquire(settings: AppSettings): CameraEndpoint? = when (settings.mode) {
+        LinkMode.AP -> link.acquireAp(settings.apSsid, settings.apPassword)
+        LinkMode.STA -> link.findSta(settings.staHost)
+        LinkMode.BLE -> {
+            // Bluetooth finds the camera (it advertises while powered on); photos still go over its
+            // hotspot, because SnapBridge's Bluetooth image path depends on Nikon's native crypto.
+            if (ble.saved() == null) throw java.io.IOException("请先在设置里完成蓝牙配对")
+            status(Phase.CONNECTING, "正在通过蓝牙查找相机…")
+            if (!ble.reconnect(30_000)) throw java.io.IOException("蓝牙未发现相机（相机关机或不在附近）")
+            status(Phase.CONNECTING, "蓝牙已发现相机，正在连接相机 Wi-Fi…")
+            link.acquireAp(settings.apSsid, settings.apPassword)
+        }
+    }
+
+    private suspend fun connectAndSync(settings: AppSettings) = coroutineScope {
+        status(Phase.CONNECTING, when (settings.mode) {
+            LinkMode.AP -> "正在连接相机热点…"
+            LinkMode.STA -> "正在局域网中查找相机…"
+            LinkMode.BLE -> "正在连接相机…"
+        })
+        val ep = acquire(settings) ?: throw java.io.IOException(
+            when (settings.mode) {
+                LinkMode.STA -> "局域网中未找到相机（确认相机已连上同一路由器，或在设置里填写相机 IP）"
+                else -> "未连上相机 Wi-Fi（确认相机已开启 Wi-Fi 热点，或在设置里填写 SSID）"
+            }
+        )
+        LogBook.i("engine", "相机地址 ${ep.host}（${ep.via}）")
+        endpoint = ep
+        val lost = CompletableDeferred<Throwable?>()
+        sessionLost.set(lost)
+        val (guid, name) = idFor(settings.mode)
+        val s = CameraSession.open(
+            ep.host, ep.socketFactory, guid, name,
+            onEvent = ::onCameraEvent,
+            onClosed = { lost.complete(it) },
+        )
+        session = s
+        infoCache.clear(); sizeCache.clear()
+        LogBook.i("engine", "已连接 ${s.info.manufacturer} ${s.info.model} 固件 ${s.info.deviceVersion}，支持 ${s.info.operations.size} 个命令")
+        LogBook.d("engine", "ops: " + s.info.operations.sorted().joinToString { "%04X".format(it) })
+        _state.update { it.copy(camera = s.info.model, via = ep.via, connections = 1) }
+        if (settings.mode == LinkMode.STA && settings.staHost != ep.host) {
+            settingsRepo.update { it.copy(staHost = ep.host) }
+        }
+
+        if (s.restricted) pair(s)
+        attemptsWithoutProgress = 0
+
+        // Background helpers: Nikon event polling + keep-alive.
+        val helpers = launch { helperLoop(s) }
+        val watcher = launch {
+            val t = lost.await()
+            throw java.io.IOException("相机连接已断开" + (t?.message?.let { "：$it" } ?: ""))
+        }
+        try {
+            workLoop(s)
+        } finally {
+            helpers.cancel()
+            watcher.cancel()
+        }
+    }
+
+    private suspend fun pair(s: CameraSession) {
+        val code = s.startPairing()
+        LogBook.i("engine", "相机请求配对，验证码 $code")
+        val answer = CompletableDeferred<Boolean>()
+        pairingAnswer = answer
+        _state.update { it.copy(phase = Phase.PAIRING, pairingCode = code, message = "请核对相机屏幕上的验证码：$code") }
+        Notifier.pairing(ctx, code)
+        val ok = withTimeoutOrNull(5 * 60_000L) { answer.await() } ?: false
+        pairingAnswer = null
+        _state.update { it.copy(pairingCode = null) }
+        Notifier.cancelAlert(ctx)
+        if (!ok) throw CancellationException("用户取消配对").also { stop() }
+        s.confirmPairing()
+        LogBook.i("engine", "已提交配对确认，请在相机上完成向导")
+        status(Phase.CONNECTING, "已确认配对，请在相机上点“确定”完成向导，稍后自动重连")
+        delay(4000)
+        throw ReconnectSignal()
+    }
+
+    /** Not an error: the camera needs a fresh connection (e.g. right after pairing). */
+    private class ReconnectSignal : java.io.IOException("重新连接")
+
+    private fun onCameraEvent(e: PtpIpClient.Event) {
+        when (e.code) {
+            Ptp.EC_OBJECT_ADDED, Ptp.EC_NIKON_OBJECT_ADDED_IN_SDRAM, Ptp.EC_STORE_ADDED,
+            Ptp.EC_STORAGE_INFO_CHANGED, Ptp.EC_CAPTURE_COMPLETE, Ptp.EC_OBJECT_REMOVED -> {
+                LogBook.d("engine", "事件 ${Ptp.opName(e.code)} ${e.params.joinToString { "%08X".format(it) }}")
+                if (e.code == Ptp.EC_OBJECT_REMOVED || e.code == Ptp.EC_STORE_REMOVED) infoCache.clear()
+                hints.trySend(Unit)
+            }
+        }
+    }
+
+    /** Polls Nikon GetEvent every 2 s and, while idle, rescans every 15 s (also the keep-alive). */
+    private suspend fun helperLoop(s: CameraSession) {
+        var lastScan = System.currentTimeMillis()
+        while (true) {
+            delay(1000)
+            if (s.pollEvents) {
+                val evs = runCatching { s.pollNikonEvents() }.getOrDefault(emptyList())
+                if (evs.any { it.first == Ptp.EC_OBJECT_ADDED || it.first == Ptp.EC_NIKON_OBJECT_ADDED_IN_SDRAM ||
+                        it.first == Ptp.EC_STORAGE_INFO_CHANGED }) {
+                    hints.trySend(Unit)
+                }
+            }
+            val idle = _state.value.phase == Phase.WATCHING
+            if (idle && System.currentTimeMillis() - lastScan > 15_000) {
+                lastScan = System.currentTimeMillis()
+                hints.trySend(Unit) // periodic diff doubles as keep-alive
+            } else if (!idle) {
+                lastScan = System.currentTimeMillis()
+            }
+        }
+    }
+
+    private suspend fun workLoop(s: CameraSession) {
+        while (true) {
+            val settings = settingsRepo.current()
+            status(Phase.SCANNING, "正在读取相机文件列表…")
+            scan(s, settings)
+            if (queueSize() > 0) transferAll(s, settings)
+            if (!_state.value.watch) return
+            status(Phase.WATCHING, "已同步，等待新照片…")
+            hints.receive()
+            delay(700) // let the camera finish writing the new file
+        }
+    }
+
+    // ------------------------------------------------------------------ scanning
+
+    private suspend fun scan(s: CameraSession, settings: AppSettings) {
+        val handles = s.listHandles()
+        val current = handles.toHashSet()
+        infoCache.keys.retainAll(current)
+        var fetched = 0
+        val files = s.expandFolders(handles) { h ->
+            infoCache[h] ?: s.objectInfo(h)?.also {
+                infoCache[h] = it
+                fetched++
+                if (fetched % 50 == 0) status(Phase.SCANNING, "正在读取文件信息… $fetched")
+            }
+        }
+        val cam = s.cameraId
+        val since = history.since(cam) ?: run {
+            val newest = files.maxOfOrNull { norm(it.captureDate) } ?: "00000000T000000"
+            history.setSince(cam, newest)
+            LogBook.i("engine", "首次连接此相机：$newest 之前的照片视为旧照片（可在设置中改为同步全部）")
+            newest
+        }
+        val list = ArrayList<CamFile>(files.size)
+        val toQueue = ArrayList<Job2>()
+        var skippedNow = 0
+        for (oi in files) {
+            val kind = FileKind.of(oi.fileName)
+            val size = sizeCache[oi.handle] ?: s.size64(oi).also { sizeCache[oi.handle] = it }
+            val key = HistoryDb.key(cam, oi.fileName, size, oi.captureDate)
+            val status = when {
+                kind == null || kind !in settings.kinds -> FileStatus.FILTERED
+                history.isDone(key) -> FileStatus.DONE
+                key in manual -> FileStatus.QUEUED
+                settings.scope == SyncScope.NEW_ONLY && norm(oi.captureDate) <= since -> FileStatus.OLD
+                else -> FileStatus.QUEUED
+            }
+            var st = status
+            if (st == FileStatus.QUEUED) {
+                val sub = writer.subPath(settings, kind, oi.captureDate)
+                val existing = if (partials.containsKey(key)) null else runCatching { writer.findExisting(settings.destination, sub, oi.fileName) }.getOrNull()
+                if (existing != null && existing.size == size) {
+                    history.markDone(key, cam, oi.fileName, size, oi.captureDate, existing.uri.toString())
+                    st = FileStatus.DONE
+                    skippedNow++
+                } else {
+                    toQueue += Job2(oi, size, key, sub, kind)
+                }
+            }
+            list += CamFile(oi, size, kind, st)
+        }
+        list.sortByDescending { norm(it.info.captureDate) }
+        _files.value = list
+        // Oldest first, so a long session lands in shooting order.
+        toQueue.sortBy { norm(it.info.captureDate) }
+        queueLock.withLock {
+            queue.clear()
+            toQueue.filter { it.key !in inFlight.keys }.forEach { queue += it }
+        }
+        if (skippedNow > 0) LogBook.i("engine", "目标位置已有 $skippedNow 个相同文件，已跳过")
+        _state.update {
+            it.copy(queued = queueSize(), skipped = it.skipped + skippedNow, bytesQueued = toQueue.sumOf { j -> j.size })
+        }
+    }
+
+    private fun norm(d: String) = d.take(15)
+
+    private suspend fun queueSize() = queueLock.withLock { queue.size }
+
+    private suspend fun nextJob(): Job2? = queueLock.withLock {
+        queue.removeFirstOrNull()?.also { inFlight[it.key] = Active(it.info.fileName, it.size, 0) }
+    }
+
+    // ------------------------------------------------------------------ transfer
+
+    private suspend fun transferAll(primary: CameraSession, settings: AppSettings) = coroutineScope {
+        status(Phase.TRANSFERRING, "正在传输…")
+        val extras = ArrayList<CameraSession>()
+        val cam = primary.cameraId
+        val wanted = minOf(settings.threads.coerceIn(1, 4), identity.parallelMax(cam) ?: 4)
+        if (wanted > 1 && queueSize() > 1) {
+            // Opportunistic: extra links may be refused; a refusal never touches the primary.
+            for (i in 2..wanted) {
+                val extra = runCatching {
+                    val (guid, name) = idFor(settings.mode)
+                    CameraSession.open(
+                        primary.host, sessionFactory(), guid, name,
+                        onEvent = {}, onClosed = {}, withEvents = true, attempts = 1,
+                    )
+                }
+                val es = extra.getOrNull()
+                if (es == null) {
+                    LogBook.i("engine", "相机不接受第 $i 条并行连接（${extra.exceptionOrNull()?.message}），记住上限 ${i - 1}")
+                    identity.setParallelMax(cam, i - 1)
+                    break
+                }
+                extras += es
+            }
+            if (primary.client.isClosed) {
+                LogBook.w("engine", "开启并行连接导致主连接断开，此相机以后只用单连接")
+                identity.setParallelMax(cam, 1)
+                extras.forEach { it.close() }
+                throw java.io.IOException("并行连接被相机拒绝")
+            }
+            if (extras.size + 1 == wanted && identity.parallelMax(cam) == null) {
+                LogBook.i("engine", "相机接受 $wanted 条并行连接")
+            }
+        }
+        _state.update { it.copy(connections = 1 + extras.size) }
+        val workers = (listOf(primary) + extras).map { sess ->
+            launch {
+                while (true) {
+                    val job = nextJob() ?: break
+                    val ok = runCatching { transferOne(sess, job, settings) }
+                    val err = ok.exceptionOrNull()
+                    inFlight.remove(job.key)
+                    if (err != null) {
+                        if (err is CancellationException) throw err
+                        if (sess !== primary && sess.client.isClosed) {
+                            // Extra link died: hand the job back and retire this worker.
+                            queueLock.withLock { queue.addFirst(job) }
+                            break
+                        }
+                        if (sess.client.isClosed) {
+                            queueLock.withLock { queue.addFirst(job) }
+                            throw err
+                        }
+                        LogBook.e("engine", "传输失败 ${job.info.fileName}", err)
+                        _state.update { it.copy(failed = it.failed + 1) }
+                        partials.remove(job.key)?.discardWrite()
+                    }
+                    publishProgress()
+                }
+            }
+        }
+        try {
+            workers.forEach { it.join() }
+        } finally {
+            extras.forEach { e -> launch(Dispatchers.IO) { e.close() } }
+            _state.update { it.copy(connections = 1) }
+        }
+    }
+
+    @Volatile private var endpoint: CameraEndpoint? = null
+    private fun sessionFactory() = endpoint?.socketFactory ?: javax.net.SocketFactory.getDefault()
+
+    private suspend fun transferOne(s: CameraSession, job: Job2, settings: AppSettings) {
+        val dest = settings.destination
+        var target = partials[job.key]
+        var append = false
+        if (target != null) {
+            val onDisk = writer.sizeOf(target.uri)
+            if (onDisk == target.written && onDisk > 0) append = true else target.written = 0
+        } else {
+            target = writer.create(dest, job.sub, job.info.fileName, captureMillis(job.info.captureDate))
+            partials[job.key] = target
+        }
+        val start = target.written
+        if (start > 0) LogBook.i("engine", "续传 ${job.info.fileName}，从 ${start / 1024} KB 开始")
+        val t0 = System.currentTimeMillis()
+        writer.open(target, append).use { out ->
+            Downloader(s.client, useEx = s.useEx).download(job.info.handle, start, job.size, out) { off ->
+                val delta = off - target.written
+                target.written = off
+                inFlight[job.key] = Active(job.info.fileName, job.size, off)
+                countBytes(delta)
+            }
+        }
+        val onDisk = writer.sizeOf(target.uri)
+        if (onDisk >= 0 && onDisk != job.size) {
+            throw java.io.IOException("大小不符：期望 ${job.size}，写入 $onDisk")
+        }
+        target.finishWrite()
+        partials.remove(job.key)
+        history.markDone(job.key, s.cameraId, job.info.fileName, job.size, job.info.captureDate, target.uri.toString())
+        manual.remove(job.key)
+        val secs = (System.currentTimeMillis() - t0).coerceAtLeast(1) / 1000.0
+        LogBook.i("engine", "完成 ${target.finalName} (${job.size / 1024} KB, %.1f MB/s)".format(job.size / 1048576.0 / secs))
+        _state.update {
+            it.copy(
+                done = it.done + 1,
+                recent = (listOf(target.finalName) + it.recent).take(30),
+            )
+        }
+        _files.update { l -> l.map { if (it.info.handle == job.info.handle) it.copy(status = FileStatus.DONE) else it } }
+    }
+
+    private fun captureMillis(d: String): Long? = runCatching {
+        SimpleDateFormat("yyyyMMdd'T'HHmmss", Locale.US).apply { timeZone = TimeZone.getDefault() }.parse(d.take(15))?.time
+    }.getOrNull()
+
+    private fun countBytes(delta: Long) {
+        val now = System.currentTimeMillis()
+        totalBytes.addAndGet(delta)
+        synchronized(bytesWindow) {
+            bytesWindow.addLast(now to delta)
+            while (bytesWindow.isNotEmpty() && now - bytesWindow.first().first > 3000) bytesWindow.removeFirst()
+        }
+        publishProgressThrottled(now)
+    }
+
+    @Volatile private var lastPublish = 0L
+    private fun publishProgressThrottled(now: Long) {
+        if (now - lastPublish < 400) return
+        lastPublish = now
+        publishProgress()
+    }
+
+    private fun publishProgress() {
+        val now = System.currentTimeMillis()
+        val speed = synchronized(bytesWindow) {
+            val span = (now - (bytesWindow.firstOrNull()?.first ?: now)).coerceAtLeast(500)
+            bytesWindow.sumOf { it.second } * 1000 / span
+        }
+        val q = queue.size
+        _state.update {
+            it.copy(
+                speed = speed,
+                bytesDone = totalBytes.get(),
+                queued = q,
+                active = inFlight.values.toList(),
+                message = if (inFlight.isEmpty()) it.message else "正在传输 ${inFlight.size} 个文件，剩余 $q 个",
+            )
+        }
+    }
+
+    private fun status(p: Phase, msg: String) {
+        _state.update { it.copy(phase = p, message = msg) }
+    }
+
+    private fun closeSession() {
+        val s = session ?: return
+        session = null
+        runCatching { s.close() }
+        _state.update { it.copy(connections = 0, active = emptyList()) }
+        inFlight.clear()
+    }
+
+    private class CompletableDeferredHolder {
+        @Volatile var value: CompletableDeferred<Throwable?>? = null
+        fun set(d: CompletableDeferred<Throwable?>) { value = d }
+    }
+}

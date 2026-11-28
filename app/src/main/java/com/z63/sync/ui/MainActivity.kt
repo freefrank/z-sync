@@ -1,0 +1,124 @@
+package com.z63.sync.ui
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Subject
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.core.content.ContextCompat
+import com.z63.sync.App
+
+class MainActivity : ComponentActivity() {
+
+    private val permissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+        requestBasePermissions()
+        setContent {
+            ZTheme { Root(this) }
+        }
+    }
+
+    fun requestBasePermissions(withBluetooth: Boolean = false) {
+        val want = buildList {
+            if (Build.VERSION.SDK_INT >= 33) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+                add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            } else {
+                add(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
+            if (withBluetooth) {
+                if (Build.VERSION.SDK_INT >= 31) {
+                    add(Manifest.permission.BLUETOOTH_SCAN)
+                    add(Manifest.permission.BLUETOOTH_CONNECT)
+                } else {
+                    add(Manifest.permission.ACCESS_FINE_LOCATION)
+                }
+            }
+        }.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+        if (want.isNotEmpty()) permissionLauncher.launch(want.distinct().toTypedArray())
+    }
+
+    fun isIgnoringBatteryOptimizations(): Boolean =
+        getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
+
+    fun requestIgnoreBatteryOptimizations() {
+        runCatching {
+            startActivity(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
+            )
+        }.onFailure { openAppDetails() }
+    }
+
+    fun openAppDetails() {
+        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+    }
+
+    fun openWifiSettings() {
+        startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+    }
+}
+
+@Composable
+private fun Root(act: MainActivity) {
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    val app = App.instance
+    Scaffold(
+        bottomBar = {
+            NavigationBar {
+                listOf(
+                    Triple("同步", Icons.Default.Sync, 0),
+                    Triple("相机", Icons.Default.CameraAlt, 1),
+                    Triple("设置", Icons.Default.Settings, 2),
+                    Triple("日志", Icons.Default.Subject, 3),
+                ).forEach { (label, icon, i) ->
+                    NavigationBarItem(
+                        selected = tab == i, onClick = { tab = i },
+                        icon = { Icon(icon, null) }, label = { Text(label) },
+                    )
+                }
+            }
+        },
+    ) { pad ->
+        Box(Modifier.padding(pad).fillMaxSize()) {
+            Column {
+                when (tab) {
+                    0 -> SyncScreen(act, app)
+                    1 -> CameraScreen(app)
+                    2 -> SettingsScreen(act, app)
+                    else -> LogScreen(act)
+                }
+            }
+        }
+    }
+}

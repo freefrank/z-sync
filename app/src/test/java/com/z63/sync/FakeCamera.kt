@@ -1,0 +1,221 @@
+package com.z63.sync
+
+import com.z63.sync.ptp.Ptp
+import com.z63.sync.ptp.PtpReader
+import com.z63.sync.ptp.PtpWriter
+import java.io.DataInputStream
+import java.io.EOFException
+import java.io.OutputStream
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
+
+/**
+ * Minimal PTP/IP camera for JVM tests, with fault injection. Speaks the CIPA DC-005 framing the
+ * app uses; Nikon specifics (restricted pairing profile, 0x9431, GetEvent) are modelled on the
+ * behaviour described by the open-source projects the app is based on.
+ */
+class FakeCamera(
+    val objects: MutableMap<Int, Obj> = linkedMapOf(),
+    var restricted: Boolean = false,
+    var initFailReason: Int? = null,
+    var deny101B: Boolean = false,
+    var busyInfoCount: Int = 0,
+    /** Close the command socket after sending this many object bytes in total (once). */
+    var dropAfterBytes: Long = -1,
+    var maxCommandConnections: Int = 1,
+    bindPort: Int = 0,
+) : AutoCloseable {
+    class Obj(val name: String, val data: ByteArray, val captured: String = "20261128T101500", val format: Int = 0x3000)
+
+    private val server = ServerSocket(bindPort)
+    val port get() = server.localPort
+    private val sockets = CopyOnWriteArrayList<Socket>()
+    val opLog = CopyOnWriteArrayList<Int>()
+    private val connIds = AtomicInteger(0)
+    private val activeCommand = AtomicInteger(0)
+    private var bytesSent = 0L
+    private val eventOuts = CopyOnWriteArrayList<OutputStream>()
+    @Volatile var paired = false
+
+    init {
+        thread(isDaemon = true, name = "fakecam-accept") {
+            try {
+                while (true) {
+                    val s = server.accept()
+                    sockets += s
+                    thread(isDaemon = true) { runCatching { serve(s) } }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun emitObjectAdded(handle: Int) {
+        val p = PtpWriter().u16(Ptp.EC_OBJECT_ADDED).u32(0).u32(handle).toByteArray()
+        eventOuts.forEach { o -> runCatching { synchronized(o) { send(o, Ptp.PKT_EVENT, p) } } }
+    }
+
+    private fun serve(s: Socket) {
+        val inp = DataInputStream(s.getInputStream().buffered())
+        val out = s.getOutputStream().buffered()
+        val (type, payload) = read(inp)
+        when (type) {
+            Ptp.PKT_INIT_CMD_REQ -> {
+                initFailReason?.let { send(out, Ptp.PKT_INIT_FAIL, PtpWriter().u32(it).toByteArray()); s.close(); return }
+                if (activeCommand.get() >= maxCommandConnections) {
+                    send(out, Ptp.PKT_INIT_FAIL, PtpWriter().u32(2).toByteArray()); s.close(); return
+                }
+                activeCommand.incrementAndGet()
+                val id = connIds.incrementAndGet()
+                send(out, Ptp.PKT_INIT_CMD_ACK, PtpWriter().u32(id).bytes(ByteArray(16) { 7 }).utf16z("Z 6_3").u32(Ptp.PTPIP_VERSION).toByteArray())
+                try {
+                    commandLoop(s, inp, out)
+                } finally {
+                    activeCommand.decrementAndGet()
+                }
+            }
+            Ptp.PKT_INIT_EVT_REQ -> {
+                send(out, Ptp.PKT_INIT_EVT_ACK, ByteArray(0))
+                eventOuts += out
+                try {
+                    while (true) {
+                        val (t, _) = read(inp)
+                        if (t == Ptp.PKT_PROBE_REQ) synchronized(out) { send(out, Ptp.PKT_PROBE_RESP, ByteArray(0)) }
+                    }
+                } finally {
+                    eventOuts -= out
+                }
+            }
+        }
+    }
+
+    private fun commandLoop(s: Socket, inp: DataInputStream, out: OutputStream) {
+        while (true) {
+            val (type, payload) = read(inp)
+            if (type == Ptp.PKT_PROBE_REQ) { send(out, Ptp.PKT_PROBE_RESP, ByteArray(0)); continue }
+            if (type != Ptp.PKT_OP_REQ) continue
+            val r = PtpReader(payload)
+            val phase = r.u32()
+            val op = r.u16()
+            val tid = r.u32()
+            val params = IntArray(r.remaining / 4) { r.u32() }
+            var dataOut: ByteArray? = null
+            if (phase == Ptp.DATA_OUT) {
+                read(inp) // start data
+                val (_, end) = read(inp)
+                dataOut = end.copyOfRange(4, end.size)
+            }
+            opLog += op
+            handle(s, out, op, tid, params, dataOut)
+        }
+    }
+
+    private fun respond(out: OutputStream, tid: Int, code: Int, vararg params: Int) {
+        val w = PtpWriter().u16(code).u32(tid)
+        params.forEach { w.u32(it) }
+        send(out, Ptp.PKT_OP_RESP, w.toByteArray())
+    }
+
+    private fun data(s: Socket, out: OutputStream, tid: Int, d: ByteArray, countable: Boolean = false) {
+        send(out, Ptp.PKT_START_DATA, PtpWriter().u32(tid).u64(d.size.toLong()).toByteArray(), flush = false)
+        if (countable && dropAfterBytes >= 0 && bytesSent + d.size > dropAfterBytes) {
+            val n = (dropAfterBytes - bytesSent).toInt().coerceAtLeast(0)
+            send(out, Ptp.PKT_DATA, PtpWriter().u32(tid).bytes(d.copyOf(n)).toByteArray())
+            dropAfterBytes = -1
+            out.flush()
+            s.close()
+            throw EOFException("injected drop")
+        }
+        if (countable) bytesSent += d.size
+        send(out, Ptp.PKT_END_DATA, PtpWriter().u32(tid).bytes(d).toByteArray())
+    }
+
+    private fun handle(s: Socket, out: OutputStream, op: Int, tid: Int, p: IntArray, dataOut: ByteArray?) {
+        val ok = Ptp.RC_OK
+        when (op) {
+            Ptp.OC_OPEN_SESSION -> respond(out, tid, ok)
+            Ptp.OC_CLOSE_SESSION -> respond(out, tid, ok)
+            Ptp.OC_GET_DEVICE_INFO -> { data(s, out, tid, deviceInfo()); respond(out, tid, ok) }
+            Ptp.OC_GET_STORAGE_IDS -> { data(s, out, tid, PtpWriter().u32(1).u32(0x00010001).toByteArray()); respond(out, tid, ok) }
+            Ptp.OC_GET_OBJECT_HANDLES -> {
+                if (restricted && !paired) { respond(out, tid, Ptp.RC_ACCESS_DENIED); return }
+                val w = PtpWriter().u32(objects.size)
+                objects.keys.forEach { w.u32(it) }
+                data(s, out, tid, w.toByteArray()); respond(out, tid, ok)
+            }
+            Ptp.OC_GET_OBJECT_INFO -> {
+                if (busyInfoCount > 0) { busyInfoCount--; respond(out, tid, Ptp.RC_DEVICE_BUSY); return }
+                val o = objects[p[0]] ?: run { respond(out, tid, Ptp.RC_INVALID_OBJECT_HANDLE); return }
+                data(s, out, tid, objectInfo(o)); respond(out, tid, ok)
+            }
+            Ptp.OC_GET_PARTIAL_OBJECT -> {
+                if (deny101B) { respond(out, tid, Ptp.RC_ACCESS_DENIED); return }
+                val o = objects[p[0]]!!
+                val off = p[1].toLong() and 0xFFFFFFFFL
+                val n = minOf(p[2].toLong() and 0xFFFFFFFFL, o.data.size - off).toInt()
+                data(s, out, tid, o.data.copyOfRange(off.toInt(), off.toInt() + n), countable = true)
+                respond(out, tid, ok, n)
+            }
+            Ptp.OC_NIKON_GET_PARTIAL_OBJECT_EX -> {
+                val o = objects[p[0]]!!
+                val off = (p[1].toLong() and 0xFFFFFFFFL) or (p[2].toLong() shl 32)
+                val n = minOf(p[3].toLong() and 0xFFFFFFFFL, o.data.size - off).toInt()
+                data(s, out, tid, o.data.copyOfRange(off.toInt(), off.toInt() + n), countable = true)
+                respond(out, tid, ok, n)
+            }
+            Ptp.OC_GET_THUMB -> { data(s, out, tid, byteArrayOf(1, 2, 3)); respond(out, tid, ok) }
+            Ptp.OC_NIKON_CHECK_EVENT -> { data(s, out, tid, PtpWriter().u16(0).toByteArray()); respond(out, tid, ok) }
+            Ptp.OC_NIKON_PAIRING_START -> { data(s, out, tid, byteArrayOf(0, 0, 4, 7, 1, 9)); respond(out, tid, ok) }
+            Ptp.OC_NIKON_PAIRING_SUBMIT -> {
+                if (p.firstOrNull() == Ptp.RC_OK) paired = true
+                respond(out, tid, ok)
+            }
+            else -> respond(out, tid, Ptp.RC_OPERATION_NOT_SUPPORTED)
+        }
+    }
+
+    private fun deviceInfo(): ByteArray {
+        val ops = if (restricted && !paired) {
+            listOf(0x1001, 0x1002, 0x1003, Ptp.OC_NIKON_PAIRING_START, Ptp.OC_NIKON_PAIRING_SUBMIT)
+        } else {
+            listOf(0x1001, 0x1002, 0x1003, 0x1004, 0x1007, 0x1008, 0x100A, 0x101B, 0x90C7, 0x9201, 0x9203, 0x9431)
+        }
+        val w = PtpWriter().u16(100).u32(0x0A).u16(100).str("microsoft.com: 1.0").u16(0)
+        w.u32(ops.size); ops.forEach { w.u16(it) }
+        w.u32(1).u16(Ptp.EC_OBJECT_ADDED)
+        w.u32(0); w.u32(0); w.u32(0)
+        w.str("Nikon Corporation").str("Z 6_3").str("V1.10").str("3000123")
+        return w.toByteArray()
+    }
+
+    private fun objectInfo(o: Obj): ByteArray = PtpWriter()
+        .u32(0x00010001).u16(o.format).u16(0).u32(o.data.size).u16(0x3801).u32(3).u32(160).u32(120)
+        .u32(6048).u32(4032).u32(24).u32(0).u16(0).u32(0).u32(0)
+        .str(o.name).str(o.captured).str(o.captured).str("")
+        .toByteArray()
+
+    private fun read(inp: DataInputStream): Pair<Int, ByteArray> {
+        val h = ByteArray(8)
+        inp.readFully(h)
+        val r = PtpReader(h)
+        val len = r.u32()
+        val type = r.u32()
+        val p = ByteArray(len - 8)
+        inp.readFully(p)
+        return type to p
+    }
+
+    private fun send(out: OutputStream, type: Int, payload: ByteArray, flush: Boolean = true) {
+        out.write(PtpWriter().u32(8 + payload.size).u32(type).toByteArray())
+        out.write(payload)
+        if (flush) out.flush()
+    }
+
+    override fun close() {
+        runCatching { server.close() }
+        sockets.forEach { runCatching { it.close() } }
+    }
+}
