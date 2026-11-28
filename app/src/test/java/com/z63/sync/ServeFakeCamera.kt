@@ -20,6 +20,10 @@ class ServeFakeCamera {
             objs[0x29000000 + i] = FakeCamera.Obj("DSC_%04d.NEF".format(i), rnd.nextBytes(6_000_000 + i * 1000), "20261128T08%02d00".format(i))
         }
         objs[0x0A000001] = FakeCamera.Obj("DSC_0005.HIF", rnd.nextBytes(1_800_000), "20261128T081000")
+        if (System.getenv("FAKECAM_DUAL") == "1") {
+            // Second slot in backup mode: identical copies under different handles.
+            objs.entries.toList().forEach { (h, o) -> objs[h or 0x40000000] = o }
+        }
         val restricted = System.getenv("FAKECAM_RESTRICTED") == "1"
         val cam = FakeCamera(java.util.concurrent.ConcurrentHashMap(objs), restricted = restricted, maxCommandConnections = 2, bindPort = 15740,
             dropAfterBytes = (System.getenv("FAKECAM_DROP") ?: "-1").toLong())
