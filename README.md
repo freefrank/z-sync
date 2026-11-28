@@ -18,8 +18,9 @@ An Android app that syncs photos from Nikon Z cameras (built for the Z6III) to t
 - **Fast Wi-Fi transfer.** Network reads and storage writes run on separate threads (1 MiB chunks, double-buffered). Optionally up to 4 parallel PTP/IP links: if the camera refuses an extra link, the app remembers that body's limit and falls back. A refused link never touches the main one.
 - **Resume.** A dropped link reconnects with backoff and continues the file from the last written byte (`GetPartialObject`, or Nikon `0x9431` for files over 4 GiB or bodies that refuse the standard op).
 - **Destination:** the system gallery (`Pictures/<folder>`, no storage permission needed) or any folder you pick (SD card, USB drive). Optional subfolders by shooting date and by type.
-- **Skips duplicates.** A local record of transferred files, plus a same-name, same-size check at the destination, so clearing the record or reinstalling does not re-download everything.
-- **Background.** A foreground service (`connectedDevice|dataSync`) that keeps running when the app is swiped away. Optional WakeLock and high-performance Wi-Fi lock, a battery-optimization shortcut, and start on boot. The UI only observes the service, so reopening the app attaches to the running transfer instead of restarting it.
+- **Skips duplicates.** A local record of transferred files, plus a same-name, same-size check at the destination, so clearing the record does not re-download everything. (After a reinstall the gallery check cannot see the old files, because Android only shows an app the media files it created; a custom folder keeps working.) Identical copies on both card slots are transferred once, and a different photo with a reused name is saved under a new name, never overwritten.
+- **Gives up politely.** A file that fails three times is paused until you pick it again on the Camera tab; a full phone stops the queue instead of looping.
+- **Background.** A foreground service (`connectedDevice|dataSync`) that keeps running when the app is swiped away. Optional WakeLock and high-performance Wi-Fi lock (held only while a camera is connected), a battery-optimization shortcut, and start on boot. The UI only observes the service, so reopening the app attaches to the running transfer instead of restarting it.
 
 ## Camera setup (Z6III)
 
@@ -37,7 +38,7 @@ Download the APK from [Releases](../../releases). Android 10 (API 29) or later.
 
 - **No image transfer over Bluetooth.** SnapBridge sends its 2 MP "Bluetooth" images over Bluetooth Classic RFCOMM carrying PTP. Setting up that link, and the Wi-Fi credentials SnapBridge gets over BLE, are encrypted with a session key computed in Nikon's native library (`libLsSec`). That part is not reimplemented, so Bluetooth mode needs the camera's Wi-Fi to be on.
 - Hotspot mode uses the same client identity SnapBridge presents (`00112233-4455-6677-8899-AABBCCDDEEFF`, "Android Device"). Router mode uses a per-install identity that the camera pairs with. Clearing app data means pairing again.
-- Store HIF in the gallery and the extension becomes `.HEIC` (same format), because Android's media store only keeps extensions it knows. To keep original names, pick a custom folder.
+- Store HIF in the gallery and the extension becomes `.HEIC` (same format), because Android's media store only keeps extensions it knows. Files the gallery cannot hold (such as N-RAW `.NEV`) go to `Download/<folder>`. To keep everything together with original names, pick a custom folder.
 
 ## Build
 

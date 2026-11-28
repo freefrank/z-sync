@@ -50,7 +50,7 @@ class DestinationWriter(private val ctx: Context) {
         if (mimeFor(ext) != null) return name
         // HIF is HEIF/HEVC; the media provider only keeps extensions it knows.
         if (ext == "hif") return name.substringBeforeLast('.') + ".HEIC"
-        return name
+        return name // unknown types go to Download/ with their original name
     }
 
     fun findExisting(dest: Destination, sub: String, name: String): Existing? = when (dest) {
@@ -68,6 +68,15 @@ class DestinationWriter(private val ctx: Context) {
         cr.openOutputStream(target.uri, if (append) "wa" else "wt")
             ?: error("无法打开输出文件 ${target.finalName}")
 
+    /** Free bytes at the destination, or -1 when it cannot be determined (non-primary SAF tree). */
+    fun freeBytes(dest: Destination): Long = runCatching {
+        val primary = when (dest) {
+            is Destination.Media -> true
+            is Destination.Tree -> DocumentsContract.getTreeDocumentId(Uri.parse(dest.uri)).startsWith("primary:")
+        }
+        if (primary) android.os.StatFs(android.os.Environment.getExternalStorageDirectory().path).availableBytes else -1L
+    }.getOrDefault(-1L)
+
     fun sizeOf(uri: Uri): Long = runCatching {
         cr.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
     }.getOrDefault(-1L)
@@ -81,21 +90,29 @@ class DestinationWriter(private val ctx: Context) {
 
     private fun collectionFor(mime: String): Uri = when {
         mime.startsWith("video/") -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        else -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        mime.startsWith("image/") -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        else -> MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
     }
 
-    private fun relPath(dest: Destination.Media, sub: String): String {
-        val base = dest.relativeDir.trim('/')
+    /** MIME for the gallery: known media types, HIF stored as HEIC, anything else as a download. */
+    private fun mediaMime(name: String): String {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return mimeFor(ext) ?: if (ext == "heic") "image/heic" else "application/octet-stream"
+    }
+
+    private fun relPath(dest: Destination.Media, sub: String, mime: String): String {
+        var base = dest.relativeDir.trim('/')
+        // Non-media files (e.g. N-RAW .NEV) are not allowed under Pictures/; keep them in Download/.
+        if (!mime.startsWith("image/") && !mime.startsWith("video/")) base = "Download/" + base.substringAfterLast('/')
         return (if (sub.isEmpty()) base else "$base/$sub") + "/"
     }
 
     private fun findMedia(dest: Destination.Media, sub: String, name: String): Existing? {
-        val ext = name.substringAfterLast('.', "").lowercase()
-        val mime = mimeFor(ext) ?: "image/heif"
+        val mime = mediaMime(name)
         val coll = collectionFor(mime)
         val proj = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.SIZE)
         val sel = "${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.DISPLAY_NAME}=?"
-        cr.query(coll, proj, sel, arrayOf(relPath(dest, sub), name), null)?.use { c ->
+        cr.query(coll, proj, sel, arrayOf(relPath(dest, sub, mime), name), null)?.use { c ->
             if (c.moveToFirst()) {
                 val uri = Uri.withAppendedPath(coll, c.getLong(0).toString())
                 return Existing(uri, c.getLong(1))
@@ -105,15 +122,16 @@ class DestinationWriter(private val ctx: Context) {
     }
 
     private fun createMedia(dest: Destination.Media, sub: String, name: String, captureMillis: Long?): OutputTarget {
-        val ext = name.substringAfterLast('.', "").lowercase()
-        val mime = mimeFor(ext) ?: "image/heif"
+        val mime = mediaMime(name)
         val coll = collectionFor(mime)
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, mime)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, relPath(dest, sub))
+            put(MediaStore.MediaColumns.RELATIVE_PATH, relPath(dest, sub, mime))
             put(MediaStore.MediaColumns.IS_PENDING, 1)
-            if (captureMillis != null) put(MediaStore.MediaColumns.DATE_TAKEN, captureMillis)
+            if (captureMillis != null && (mime.startsWith("image/") || mime.startsWith("video/"))) {
+                put(MediaStore.MediaColumns.DATE_TAKEN, captureMillis)
+            }
         }
         val uri = cr.insert(coll, values) ?: error("MediaStore 拒绝创建 $name")
         return OutputTarget(
@@ -191,9 +209,15 @@ class DestinationWriter(private val ctx: Context) {
         return OutputTarget(
             uri, name,
             finish = {
-                // Replace a stale file of the same name (e.g. a smaller broken copy).
-                findChild(tree, parent, name)?.let { runCatching { DocumentsContract.deleteDocument(cr, it.uri) } }
-                DocumentsContract.renameDocument(cr, uri, name)
+                // Never overwrite: a same-name file here is a different photo (dedup already
+                // skipped identical ones), e.g. after the camera's file counter was reset.
+                var final = name
+                var n = 1
+                while (findChild(tree, parent, final) != null) {
+                    final = name.substringBeforeLast('.') + " ($n)." + name.substringAfterLast('.', "")
+                    n++
+                }
+                DocumentsContract.renameDocument(cr, uri, final)
             },
             discard = { runCatching { DocumentsContract.deleteDocument(cr, uri) } },
         )

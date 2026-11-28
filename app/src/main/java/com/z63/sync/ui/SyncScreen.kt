@@ -172,7 +172,7 @@ private fun modeHint(s: AppSettings) = when (s.mode) {
     LinkMode.AP -> "相机：网络菜单 → 连接智能设备 → Wi-Fi 连接（相机作为热点）。" +
         if (s.apSsid.isBlank()) "可在设置里填写相机 SSID/密码，App 会自动连接；否则请先在系统 Wi-Fi 里连上相机。" else "将自动连接 ${s.apSsid}。"
     LinkMode.STA -> "相机：网络菜单 → 连接到计算机 → 新建配置，连上与手机相同的路由器。首次连接需在 App 与相机上核对验证码。"
-    LinkMode.BLE -> "实验功能：先在设置里完成蓝牙配对。蓝牙用于发现和唤醒相机，照片经相机热点 Wi-Fi 传输。"
+    LinkMode.BLE -> "实验功能：先在设置里完成蓝牙配对。蓝牙只用来发现开机的相机，照片仍经相机热点 Wi-Fi 传输，相机端需开启 Wi-Fi。"
 }
 
 private fun phaseLabel(p: Phase) = when (p) {

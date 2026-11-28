@@ -34,6 +34,9 @@ class CameraSession private constructor(
     val useEx = AtomicBoolean(false)
     var pollEvents = Ptp.OC_NIKON_CHECK_EVENT in info.operations
     private var appModeTried = false
+    private var appModeOn = false
+    /** 0x9435 application mode is only tried for STA "connect to computer" sessions. */
+    var allowAppMode = false
 
     val supportsSize64 get() = Ptp.OC_NIKON_GET_OBJECT_SIZE in info.operations
 
@@ -67,7 +70,7 @@ class CameraSession private constructor(
                 runCatching { retryBusy { client.objectHandles(sid, 0, 0) } }.getOrNull()?.let { out += it.asList() }
             }
         }
-        if (out.isEmpty() && !appModeTried) {
+        if (out.isEmpty() && !appModeTried && allowAppMode) {
             appModeTried = true
             if (enterApplicationMode()) return listHandles()
         }
@@ -148,7 +151,7 @@ class CameraSession private constructor(
         if (Ptp.OC_NIKON_CHANGE_APPLICATION_MODE in info.operations) {
             val (r, _) = client.transact(Ptp.OC_NIKON_CHANGE_APPLICATION_MODE, intArrayOf(1))
             LogBook.i("session", "卡上无对象，尝试 0x9435(1)：${Ptp.opName(r.code)}")
-            if (r.ok()) { Thread.sleep(600); return true }
+            if (r.ok()) { appModeOn = true; Thread.sleep(600); return true }
         }
         val data = byteArrayOf(1)
         val (r2, _) = client.transact(Ptp.OC_SET_DEVICE_PROP_VALUE, intArrayOf(Ptp.DPC_NIKON_APPLICATION_MODE), dataOut = data)
@@ -158,6 +161,7 @@ class CameraSession private constructor(
     }
 
     fun close() {
+        if (appModeOn && !client.isClosed) runCatching { client.transact(Ptp.OC_NIKON_CHANGE_APPLICATION_MODE, intArrayOf(0)) }
         // SnapBridge ends with 0x9407(0) before CloseSession; harmless if unsupported.
         if (!client.isClosed && Ptp.OC_NIKON_END_TRANSFER in info.operations) {
             runCatching { client.transact(Ptp.OC_NIKON_END_TRANSFER, intArrayOf(0)) }

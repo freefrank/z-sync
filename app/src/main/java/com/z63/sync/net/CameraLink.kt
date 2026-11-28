@@ -153,7 +153,7 @@ class CameraLink(private val ctx: Context) {
         }
     }
 
-    suspend fun findSta(savedHost: String): CameraEndpoint? {
+    suspend fun findSta(savedHost: String, sweep: Boolean): CameraEndpoint? {
         val wifi = currentWifi()
         val factory = wifi?.socketFactory ?: SocketFactory.getDefault()
         if (savedHost.isNotBlank() && probe(savedHost, factory, 2000)) {
@@ -162,6 +162,7 @@ class CameraLink(private val ctx: Context) {
         discoverBonjour(6000)?.let { host ->
             if (probe(host, factory, 2000)) return CameraEndpoint(host, factory, wifi, "STA (Bonjour)")
         }
+        if (!sweep) return null
         val lp = wifi?.let { cm.getLinkProperties(it) } ?: return null
         scanSubnet(lp, factory)?.let { return CameraEndpoint(it, factory, wifi, "STA (扫描)") }
         return null

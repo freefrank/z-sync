@@ -9,6 +9,7 @@ import android.os.PowerManager
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.z63.sync.App
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -51,8 +52,11 @@ class SyncService : LifecycleService() {
             }
         }
         lifecycleScope.launch {
-            App.instance.settings.flow.map { it.keepAliveWakeLock }.distinctUntilChanged().collect { keep ->
-                if (keep) acquireLocks() else releaseLocks()
+            // Hold locks only while a camera session is open, so an absent camera costs no battery.
+            val connected = engine.state.map { it.connections > 0 }.distinctUntilChanged()
+            val keep = App.instance.settings.flow.map { it.keepAliveWakeLock }.distinctUntilChanged()
+            combine(connected, keep) { c, k -> c && k }.distinctUntilChanged().collect { on ->
+                if (on) acquireLocks() else releaseLocks()
             }
         }
     }

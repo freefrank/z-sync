@@ -93,7 +93,7 @@ fun SettingsScreen(act: MainActivity, app: App) {
         }
         Choice("只同步新拍的照片", s.scope == SyncScope.NEW_ONLY) { upd { it.copy(scope = SyncScope.NEW_ONLY) } }
         Choice("同步卡上全部照片", s.scope == SyncScope.ALL) { upd { it.copy(scope = SyncScope.ALL) } }
-        Hint("“新照片”指第一次连接这台相机之后拍的照片。已传过、或目标位置已有同名同大小的文件，都会跳过。")
+        Hint("“新照片”指第一次连接这台相机之后拍的照片。已传过、或目标位置已有同名同大小的文件，都会跳过。连续失败 3 次的文件会暂停重试，可在“相机”页手动选中重下。")
         TextButton(onClick = {
             scope.launch(Dispatchers.IO) { app.history.resetSince() }
         }) { Text("把“新照片”的起点重设为现在") }
@@ -156,7 +156,7 @@ fun SettingsScreen(act: MainActivity, app: App) {
         BleSection(act, app)
 
         Section("后台与保活")
-        Toggle("传输时保持唤醒（WakeLock + Wi-Fi 高性能锁）", s.keepAliveWakeLock) { v -> upd { it.copy(keepAliveWakeLock = v) } }
+        Toggle("连上相机时保持唤醒（WakeLock + Wi-Fi 高性能锁）", s.keepAliveWakeLock) { v -> upd { it.copy(keepAliveWakeLock = v) } }
         Toggle("开机后自动开始常驻同步", s.startOnBoot) { v -> upd { it.copy(startOnBoot = v) } }
         Row {
             OutlinedButton(onClick = { act.requestIgnoreBatteryOptimizations() }) {

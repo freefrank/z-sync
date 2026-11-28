@@ -102,6 +102,29 @@ class SyncEngine(
     /** Partially written files keyed by history key, so a dropped link resumes mid-file. */
     private val partials = ConcurrentHashMap<String, OutputTarget>()
     private val manual = ConcurrentHashMap.newKeySet<String>()
+    /** Non-connection failures per file; after [MAX_FAILURES] the file is skipped until picked manually. */
+    private val failures = ConcurrentHashMap<String, Int>()
+
+    private class StaleHandle : java.io.IOException("句柄已失效")
+    private class NoSpace : java.io.IOException("手机存储空间不足，已暂停传输")
+    private fun isNoSpace(t: Throwable): Boolean {
+        var c: Throwable? = t
+        while (c != null) {
+            val m = c.message.orEmpty()
+            if ("ENOSPC" in m || "No space" in m) return true
+            c = c.cause
+        }
+        return false
+    }
+
+    companion object {
+        private const val MAX_FAILURES = 3
+        private const val RESERVE_BYTES = 64L shl 20
+        private val CHANGE_EVENTS = setOf(
+            Ptp.EC_OBJECT_ADDED, Ptp.EC_NIKON_OBJECT_ADDED_IN_SDRAM, Ptp.EC_STORE_ADDED, Ptp.EC_STORE_REMOVED,
+            Ptp.EC_STORAGE_INFO_CHANGED, Ptp.EC_OBJECT_REMOVED,
+        )
+    }
 
     private val queueLock = Mutex()
     private val queue = ArrayDeque<Job2>()
@@ -143,13 +166,21 @@ class SyncEngine(
 
     fun answerPairing(ok: Boolean) { pairingAnswer?.complete(ok) }
 
-    fun rescan() { hints.trySend(Unit) }
+    fun rescan() {
+        forceDiscovery = true
+        hints.trySend(Unit)
+    }
+
+    /** Subnet sweep is only done when no camera address is known or the user asks for it. */
+    @Volatile private var forceDiscovery = false
 
     /** Queue files picked in the browser regardless of the "new only" rule. */
     fun requestFiles(handles: Collection<Int>) {
         val cam = session?.cameraId ?: return
         handles.mapNotNull { infoCache[it] }.forEach { oi ->
-            manual += HistoryDb.key(cam, oi.fileName, sizeCache[oi.handle] ?: oi.compressedSize, oi.captureDate)
+            val k = HistoryDb.key(cam, oi.fileName, sizeCache[oi.handle] ?: oi.compressedSize, oi.captureDate)
+            manual += k
+            failures.remove(k)
         }
         hints.trySend(Unit)
     }
@@ -180,9 +211,9 @@ class SyncEngine(
                     backoff = 1000L
                 } else {
                     LogBook.w("engine", "连接中断", err)
-                    if (err is InitFailException) {
+                    if (err is InitFailException || err is NoSpace) {
                         status(Phase.ERROR, err.message ?: "相机拒绝连接")
-                        backoff = 30_000L
+                        backoff = if (err is NoSpace) 300_000L else 30_000L
                     } else {
                         status(Phase.RETRY_WAIT, "连接中断：${err.message ?: err.javaClass.simpleName}，${backoff / 1000} 秒后重连")
                     }
@@ -193,7 +224,8 @@ class SyncEngine(
                 }
                 // Wait for backoff, or a manual retry.
                 withTimeoutOrNull(backoff) { hints.receive() }
-                backoff = min(backoff * 2, 30_000L)
+                backoff = if (backoff >= 30_000L) backoff else min(backoff * 2, 30_000L)
+                forceDiscovery = false
             }
         } finally {
             closeSession()
@@ -212,7 +244,7 @@ class SyncEngine(
 
     private suspend fun acquire(settings: AppSettings): CameraEndpoint? = when (settings.mode) {
         LinkMode.AP -> link.acquireAp(settings.apSsid, settings.apPassword)
-        LinkMode.STA -> link.findSta(settings.staHost)
+        LinkMode.STA -> link.findSta(settings.staHost, sweep = settings.staHost.isBlank() || forceDiscovery)
         LinkMode.BLE -> {
             // Bluetooth finds the camera (it advertises while powered on); photos still go over its
             // hotspot, because SnapBridge's Bluetooth image path depends on Nikon's native crypto.
@@ -246,6 +278,7 @@ class SyncEngine(
             onEvent = ::onCameraEvent,
             onClosed = { lost.complete(it) },
         )
+        s.allowAppMode = settings.mode == LinkMode.STA
         session = s
         infoCache.clear(); sizeCache.clear()
         LogBook.i("engine", "已连接 ${s.info.manufacturer} ${s.info.model} 固件 ${s.info.deviceVersion}，支持 ${s.info.operations.size} 个命令")
@@ -296,13 +329,20 @@ class SyncEngine(
 
     private fun onCameraEvent(e: PtpIpClient.Event) {
         when (e.code) {
-            Ptp.EC_OBJECT_ADDED, Ptp.EC_NIKON_OBJECT_ADDED_IN_SDRAM, Ptp.EC_STORE_ADDED,
+            Ptp.EC_OBJECT_ADDED, Ptp.EC_NIKON_OBJECT_ADDED_IN_SDRAM, Ptp.EC_STORE_ADDED, Ptp.EC_STORE_REMOVED,
             Ptp.EC_STORAGE_INFO_CHANGED, Ptp.EC_CAPTURE_COMPLETE, Ptp.EC_OBJECT_REMOVED -> {
                 LogBook.d("engine", "事件 ${Ptp.opName(e.code)} ${e.params.joinToString { "%08X".format(it) }}")
-                if (e.code == Ptp.EC_OBJECT_REMOVED || e.code == Ptp.EC_STORE_REMOVED) infoCache.clear()
-                hints.trySend(Unit)
+                onChangeEvent(e.code)
             }
         }
+    }
+
+    /** Card swaps and formats reuse handles, so any store-level change drops cached metadata. */
+    private fun onChangeEvent(code: Int) {
+        if (code == Ptp.EC_OBJECT_REMOVED || code == Ptp.EC_STORE_REMOVED || code == Ptp.EC_STORE_ADDED) {
+            infoCache.clear(); sizeCache.clear()
+        }
+        hints.trySend(Unit)
     }
 
     /** Polls Nikon GetEvent every 2 s and, while idle, rescans every 15 s (also the keep-alive). */
@@ -312,10 +352,7 @@ class SyncEngine(
             delay(1000)
             if (s.pollEvents) {
                 val evs = runCatching { s.pollNikonEvents() }.getOrDefault(emptyList())
-                if (evs.any { it.first == Ptp.EC_OBJECT_ADDED || it.first == Ptp.EC_NIKON_OBJECT_ADDED_IN_SDRAM ||
-                        it.first == Ptp.EC_STORAGE_INFO_CHANGED }) {
-                    hints.trySend(Unit)
-                }
+                evs.map { it.first }.filter { it in CHANGE_EVENTS }.distinct().forEach { onChangeEvent(it) }
             }
             val idle = _state.value.phase == Phase.WATCHING
             if (idle && System.currentTimeMillis() - lastScan > 15_000) {
@@ -363,19 +400,23 @@ class SyncEngine(
         }
         val list = ArrayList<CamFile>(files.size)
         val toQueue = ArrayList<Job2>()
+        val queuedKeys = HashSet<String>()
         var skippedNow = 0
         for (oi in files) {
             val kind = FileKind.of(oi.fileName)
             val size = sizeCache[oi.handle] ?: s.size64(oi).also { sizeCache[oi.handle] = it }
             val key = HistoryDb.key(cam, oi.fileName, size, oi.captureDate)
             val status = when {
-                kind == null || kind !in settings.kinds -> FileStatus.FILTERED
                 history.isDone(key) -> FileStatus.DONE
                 key in manual -> FileStatus.QUEUED
+                kind == null || kind !in settings.kinds -> FileStatus.FILTERED
+                (failures[key] ?: 0) >= MAX_FAILURES -> FileStatus.FAILED
                 settings.scope == SyncScope.NEW_ONLY && norm(oi.captureDate) <= since -> FileStatus.OLD
                 else -> FileStatus.QUEUED
             }
             var st = status
+            // Backup-mode dual slots hold identical copies: same key, transfer once.
+            if (st == FileStatus.QUEUED && !queuedKeys.add(key)) st = FileStatus.DONE
             if (st == FileStatus.QUEUED) {
                 val sub = writer.subPath(settings, kind, oi.captureDate)
                 val existing = if (partials.containsKey(key)) null else runCatching { writer.findExisting(settings.destination, sub, oi.fileName) }.getOrNull()
@@ -456,6 +497,12 @@ class SyncEngine(
                     inFlight.remove(job.key)
                     if (err != null) {
                         if (err is CancellationException) throw err
+                        if (err is StaleHandle) { hints.trySend(Unit); continue }
+                        if (err is NoSpace || isNoSpace(err)) {
+                            LogBook.e("engine", "手机存储空间不足，暂停传输")
+                            queueLock.withLock { queue.clear() }
+                            throw NoSpace()
+                        }
                         if (sess !== primary && sess.client.isClosed) {
                             // Extra link died: hand the job back and retire this worker.
                             queueLock.withLock { queue.addFirst(job) }
@@ -465,9 +512,14 @@ class SyncEngine(
                             queueLock.withLock { queue.addFirst(job) }
                             throw err
                         }
-                        LogBook.e("engine", "传输失败 ${job.info.fileName}", err)
+                        val n = (failures[job.key] ?: 0) + 1
+                        failures[job.key] = n
+                        LogBook.e("engine", "传输失败 ${job.info.fileName}（第 $n 次）", err)
                         _state.update { it.copy(failed = it.failed + 1) }
                         partials.remove(job.key)?.discardWrite()
+                        if (n >= MAX_FAILURES) {
+                            _files.update { l -> l.map { if (it.info.handle == job.info.handle) it.copy(status = FileStatus.FAILED) else it } }
+                        }
                     }
                     publishProgress()
                 }
@@ -486,6 +538,14 @@ class SyncEngine(
 
     private suspend fun transferOne(s: CameraSession, job: Job2, settings: AppSettings) {
         val dest = settings.destination
+        // Handles can be reused after a card swap: confirm the object is still the same file.
+        val fresh = s.objectInfo(job.info.handle)
+        if (fresh == null || fresh.fileName != job.info.fileName || fresh.captureDate != job.info.captureDate) {
+            infoCache.clear(); sizeCache.clear()
+            throw StaleHandle()
+        }
+        val free = writer.freeBytes(dest)
+        if (free >= 0 && free < job.size - (partials[job.key]?.written ?: 0) + RESERVE_BYTES) throw NoSpace()
         var target = partials[job.key]
         var append = false
         if (target != null) {
