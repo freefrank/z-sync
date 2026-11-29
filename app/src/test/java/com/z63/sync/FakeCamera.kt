@@ -28,7 +28,7 @@ class FakeCamera(
     var maxCommandConnections: Int = 1,
     bindPort: Int = 0,
 ) : AutoCloseable {
-    class Obj(val name: String, val data: ByteArray, val captured: String = "20261128T101500", val format: Int = 0x3000)
+    class Obj(val name: String, val data: ByteArray, val captured: String = "20261128T101500", val format: Int = 0x3000, val parent: Int = 0)
 
     private val server = ServerSocket(bindPort)
     val port get() = server.localPort
@@ -142,8 +142,13 @@ class FakeCamera(
             Ptp.OC_GET_STORAGE_IDS -> { data(s, out, tid, PtpWriter().u32(1).u32(0x00010001).toByteArray()); respond(out, tid, ok) }
             Ptp.OC_GET_OBJECT_HANDLES -> {
                 if (restricted && !paired) { respond(out, tid, Ptp.RC_ACCESS_DENIED); return }
-                val w = PtpWriter().u32(objects.size)
-                objects.keys.forEach { w.u32(it) }
+                // PTP: parent 0xFFFFFFFF = root only, 0 = every object, else children of that folder.
+                val parent = p.getOrElse(2) { 0 }
+                val list = objects.filter { (_, o) ->
+                    when (parent) { -1 -> o.parent == 0; 0 -> true; else -> o.parent == parent }
+                }.keys
+                val w = PtpWriter().u32(list.size)
+                list.forEach { w.u32(it) }
                 data(s, out, tid, w.toByteArray()); respond(out, tid, ok)
             }
             Ptp.OC_GET_OBJECT_INFO -> {
@@ -193,7 +198,7 @@ class FakeCamera(
 
     private fun objectInfo(o: Obj): ByteArray = PtpWriter()
         .u32(0x00010001).u16(o.format).u16(0).u32(o.data.size).u16(0x3801).u32(3).u32(160).u32(120)
-        .u32(6048).u32(4032).u32(24).u32(0).u16(0).u32(0).u32(0)
+        .u32(6048).u32(4032).u32(24).u32(o.parent).u16(if (o.format == Ptp.OFC_ASSOCIATION) 1 else 0).u32(0).u32(0)
         .str(o.name).str(o.captured).str(o.captured).str("")
         .toByteArray()
 

@@ -104,13 +104,16 @@ class SyncEngine(
     private val sizeCache = ConcurrentHashMap<Int, Long>()
     /** Camera whose stored metadata was loaded in this session; null until the first scan. */
     @Volatile private var cacheLoadedFor: String? = null
+    private var listedOnce = false
     /** Partially written files keyed by history key, so a dropped link resumes mid-file. */
     private val partials = ConcurrentHashMap<String, OutputTarget>()
     private val manual = ConcurrentHashMap.newKeySet<String>()
     /** Non-connection failures per file; after [MAX_FAILURES] the file is skipped until picked manually. */
     private val failures = ConcurrentHashMap<String, Int>()
+    private val busyRetries = ConcurrentHashMap<String, Int>()
 
     private class StaleHandle : java.io.IOException("句柄已失效")
+    private class CameraBusy : java.io.IOException("相机忙，稍后重试")
     private class NoSpace : java.io.IOException("手机存储空间不足，已暂停传输")
     private fun isNoSpace(t: Throwable): Boolean {
         var c: Throwable? = t
@@ -286,7 +289,7 @@ class SyncEngine(
         )
         s.allowAppMode = settings.mode == LinkMode.STA
         session = s
-        infoCache.clear(); sizeCache.clear(); cacheLoadedFor = null
+        infoCache.clear(); sizeCache.clear(); cacheLoadedFor = null; listedOnce = false
         LogBook.i("engine", "已连接 ${s.info.manufacturer} ${s.info.model} 固件 ${s.info.deviceVersion}，支持 ${s.info.operations.size} 个命令")
         LogBook.d("engine", "ops: " + s.info.operations.sorted().joinToString { "%04X".format(it) })
         _state.update { it.copy(camera = s.info.model, via = ep.via, connections = 1) }
@@ -359,6 +362,7 @@ class SyncEngine(
 
     /** Forget all metadata of the connected camera, in memory and on disk. */
     private fun dropCache() {
+        LogBook.i("engine", "清除文件信息缓存")
         infoCache.clear(); sizeCache.clear()
         session?.cameraId?.let { history.clearObjects(it) }
     }
@@ -383,9 +387,12 @@ class SyncEngine(
     }
 
     private suspend fun workLoop(s: CameraSession) {
+        var first = true
         while (true) {
             val settings = settingsRepo.current()
-            status(Phase.SCANNING, "正在读取相机文件列表…")
+            // Later rescans are a cheap diff; keep showing "waiting" unless new files turn up.
+            if (first) status(Phase.SCANNING, "正在读取相机文件列表…")
+            first = false
             scan(s, settings)
             if (queueSize() > 0) transferAll(s, settings)
             if (!_state.value.watch) return
@@ -401,28 +408,30 @@ class SyncEngine(
         val t0 = System.currentTimeMillis()
         val cam = s.cameraId
         val handles = s.listHandles()
-        val current = handles.toHashSet()
         if (cacheLoadedFor != cam) {
             cacheLoadedFor = cam
-            loadStoredInfo(s, cam, current)
-        }
-        val gone = infoCache.keys.filter { it !in current }
-        if (gone.isNotEmpty()) {
-            gone.forEach { infoCache.remove(it); sizeCache.remove(it) }
-            history.deleteObjects(cam, gone)
+            loadStoredInfo(s, cam)
         }
         val cachedBefore = infoCache.size
         val fresh = ArrayList<Int>()
-        val files = s.expandFolders(handles) { h ->
+        val listing = s.expandFolders(handles) { h ->
             infoCache[h] ?: s.objectInfo(h)?.also {
                 infoCache[h] = it
                 fresh += h
+                if (fresh.size == 1 && _state.value.phase == Phase.WATCHING) status(Phase.SCANNING, "发现新文件，正在读取…")
                 if (fresh.size % 50 == 0) status(Phase.SCANNING, "正在读取文件信息… ${fresh.size}")
                 // Save as we go, so a link that drops during a long first read keeps what it got.
                 if (fresh.size % 100 == 0) {
                     history.putObjects(cam, fresh.takeLast(100).mapNotNull { k -> infoCache[k]?.let { o -> o to o.compressedSize } })
                 }
             }
+        }
+        val files = listing.files
+        // Anything cached that this listing (top level plus walked folders) no longer contains.
+        val gone = infoCache.keys.filter { it !in listing.seen }
+        if (gone.isNotEmpty()) {
+            gone.forEach { infoCache.remove(it); sizeCache.remove(it) }
+            history.deleteObjects(cam, gone)
         }
         val since = history.since(cam) ?: run {
             val newest = files.maxOfOrNull { norm(it.captureDate) } ?: "00000000T000000"
@@ -467,8 +476,13 @@ class SyncEngine(
         if (fresh.isNotEmpty()) {
             history.putObjects(cam, fresh.mapNotNull { h -> infoCache[h]?.let { it to (sizeCache[h] ?: it.compressedSize) } })
         }
-        if (fresh.isNotEmpty() || gone.isNotEmpty()) {
-            LogBook.i("engine", "文件列表：${handles.size} 个句柄，缓存 $cachedBefore，新读取 ${fresh.size}，移除 ${gone.size}，用时 ${System.currentTimeMillis() - t0} ms")
+        if (fresh.isNotEmpty() || gone.isNotEmpty() || !listedOnce) {
+            listedOnce = true
+            LogBook.i(
+                "engine",
+                "文件列表：顶层 ${handles.size} 个句柄，" + (if (listing.walked) "遍历 ${listing.folders} 个文件夹，" else "平铺，") +
+                    "${files.size} 个文件；缓存 $cachedBefore，新读取 ${fresh.size}，移除 ${gone.size}，用时 ${System.currentTimeMillis() - t0} ms",
+            )
         }
         // Oldest first, so a long session lands in shooting order.
         toQueue.sortBy { norm(it.info.captureDate) }
@@ -486,40 +500,52 @@ class SyncEngine(
 
     /**
      * Loads metadata saved in earlier sessions. Handles are only guaranteed stable within one
-     * session, so a few of them (newest, oldest and two random) are read back from the camera; any
-     * difference, such as after a card swap or renumbering, discards the stored copy.
+     * session, so a few of them (newest, oldest, random) are read back from the camera. A positive
+     * difference, such as after a card swap or renumbering, discards the stored copy; deleted files
+     * and busy answers prove nothing either way. Entries the listing no longer has are pruned by
+     * [scan] after it has walked the folders.
      */
-    private suspend fun loadStoredInfo(s: CameraSession, cam: String, current: Set<Int>) {
+    private suspend fun loadStoredInfo(s: CameraSession, cam: String) {
         val stored = runCatching { history.loadObjects(cam) }.getOrElse {
             LogBook.w("engine", "读取文件信息缓存失败", it); emptyMap()
         }
         if (stored.isEmpty()) return
-        val present = stored.filterKeys { it in current }
-        val stale = stored.keys - present.keys
-        if (present.isEmpty()) {
+        val files = stored.filterValues { !it.first.isFolder }.keys.sortedBy { it.toLong() and 0xFFFFFFFFL }
+        val pool = files.ifEmpty { stored.keys.toList() }
+        val candidates = (listOf(pool.last(), pool.first()) + pool.shuffled().take(6)).distinct()
+        var confirmed = 0
+        var checked = 0
+        for (h in candidates) {
+            if (confirmed >= 3) break
+            checked++
+            val cached = stored.getValue(h).first
+            when (val r = s.lookup(h)) {
+                is CameraSession.Lookup.Found -> {
+                    val now = r.info
+                    if (now.fileName != cached.fileName || now.captureDate != cached.captureDate ||
+                        now.compressedSize != cached.compressedSize || now.storageId != cached.storageId
+                    ) {
+                        LogBook.i("engine", "相机文件与缓存不一致（${cached.fileName} → ${now.fileName}），重新读取全部文件信息")
+                        history.clearObjects(cam)
+                        return
+                    }
+                    confirmed++
+                }
+                CameraSession.Lookup.Gone -> Unit // deleted on the camera; pruned after listing
+                CameraSession.Lookup.Unknown -> Unit
+            }
+        }
+        if (confirmed == 0) {
+            LogBook.i("engine", "无法核对已保存的文件信息（抽查 $checked 个均无结果），重新读取全部文件信息")
             history.clearObjects(cam)
             return
         }
-        val keys = present.keys.sortedBy { it.toLong() and 0xFFFFFFFFL }
-        val sample = (listOf(keys.first(), keys.last()) + keys.shuffled().take(2)).distinct()
-        for (h in sample) {
-            val (cached, _) = present.getValue(h)
-            val now = s.objectInfo(h)
-            if (now == null || now.fileName != cached.fileName || now.captureDate != cached.captureDate ||
-                now.compressedSize != cached.compressedSize || now.storageId != cached.storageId
-            ) {
-                LogBook.i("engine", "相机文件与缓存不一致（${cached.fileName} → ${now?.fileName}），重新读取全部文件信息")
-                history.clearObjects(cam)
-                return
-            }
-        }
-        if (stale.isNotEmpty()) history.deleteObjects(cam, stale)
-        present.forEach { (h, v) ->
+        stored.forEach { (h, v) ->
             infoCache[h] = v.first
             // An entry saved mid-scan may still hold the 32-bit placeholder for a >4 GiB file.
             if (!(v.first.sizeUnknown && v.second == v.first.compressedSize)) sizeCache[h] = v.second
         }
-        LogBook.i("engine", "使用已保存的 ${present.size} 个文件信息（抽查 ${sample.size} 个一致）")
+        LogBook.i("engine", "使用已保存的 ${stored.size} 个文件信息（抽查 $checked 个，$confirmed 个一致）")
     }
 
     private suspend fun queueSize() = queueLock.withLock { queue.size }
@@ -574,6 +600,12 @@ class SyncEngine(
                     if (err != null) {
                         if (err is CancellationException) throw err
                         if (err is StaleHandle) { hints.trySend(Unit); continue }
+                        if (err is CameraBusy && (busyRetries.merge(job.key, 1, Int::plus) ?: 0) <= 10) {
+                            // Not the file's fault: put it back and give the camera a moment.
+                            queueLock.withLock { queue.addLast(job) }
+                            delay(1500)
+                            continue
+                        }
                         if (err is NoSpace || isNoSpace(err)) {
                             LogBook.e("engine", "手机存储空间不足，暂停传输")
                             queueLock.withLock { queue.clear() }
@@ -615,11 +647,19 @@ class SyncEngine(
     private suspend fun transferOne(s: CameraSession, job: Job2, settings: AppSettings) {
         val dest = settings.destination
         // Handles can be reused after a card swap: confirm the object is still the same file.
-        val fresh = s.objectInfo(job.info.handle)
-        if (fresh == null || fresh.fileName != job.info.fileName || fresh.captureDate != job.info.captureDate) {
-            LogBook.w("engine", "${job.info.fileName} 的句柄已指向其他文件，重新读取列表")
-            dropCache()
-            throw StaleHandle()
+        when (val r = s.lookup(job.info.handle)) {
+            is CameraSession.Lookup.Found -> if (r.info.fileName != job.info.fileName || r.info.captureDate != job.info.captureDate) {
+                LogBook.w("engine", "${job.info.fileName} 的句柄已指向 ${r.info.fileName}，清除缓存并重新读取列表")
+                dropCache()
+                throw StaleHandle()
+            }
+            CameraSession.Lookup.Gone -> {
+                LogBook.i("engine", "${job.info.fileName} 已不在相机上")
+                infoCache.remove(job.info.handle); sizeCache.remove(job.info.handle)
+                history.deleteObjects(s.cameraId, listOf(job.info.handle))
+                throw StaleHandle()
+            }
+            CameraSession.Lookup.Unknown -> throw CameraBusy()
         }
         val free = writer.freeBytes(dest)
         if (free >= 0 && free < job.size - (partials[job.key]?.written ?: 0) + RESERVE_BYTES) throw NoSpace()

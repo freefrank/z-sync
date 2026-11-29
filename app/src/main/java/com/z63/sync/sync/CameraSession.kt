@@ -78,46 +78,64 @@ class CameraSession private constructor(
         return out.toIntArray()
     }
 
+    /** Files found by [expandFolders], plus every handle that was listed (files and folders). */
+    class Listing(val files: List<ObjectInfo>, val seen: Set<Int>, val folders: Int, val walked: Boolean)
+
     /**
-     * Walks folders when a flat listing only returned folders (needed by some bodies).
-     * [infoOf] lets the caller cache ObjectInfo across scans.
+     * Walks folders when the top-level listing only returned folders (Nikon lists the card root:
+     * DCIM, then 100NIKON...). [infoOf] lets the caller serve ObjectInfo from its cache; folder
+     * contents are always listed again, which is one cheap call per folder.
      */
-    suspend fun expandFolders(handles: IntArray, infoOf: suspend (Int) -> ObjectInfo?): List<ObjectInfo> {
+    suspend fun expandFolders(handles: IntArray, infoOf: suspend (Int) -> ObjectInfo?): Listing {
         val files = ArrayList<ObjectInfo>()
         val folders = ArrayDeque<ObjectInfo>()
-        val seen = HashSet<Int>()
+        val seen = LinkedHashSet<Int>()
+        var folderCount = 0
         for (h in handles) {
-            val oi = infoOf(h) ?: continue
             seen += h
-            if (oi.isFolder) folders += oi else files += oi
+            val oi = infoOf(h) ?: continue
+            if (oi.isFolder) { folders += oi; folderCount++ } else files += oi
         }
-        // Only walk if the flat listing gave us nothing but folders.
-        if (files.isEmpty()) {
+        // Only walk if the top-level listing gave us nothing but folders.
+        val walk = files.isEmpty() && folders.isNotEmpty()
+        if (walk) {
             while (folders.isNotEmpty()) {
                 val f = folders.removeFirst()
                 val kids = runCatching { retryBusy { client.objectHandles(f.storageId, 0, f.handle) } }.getOrNull() ?: continue
                 for (k in kids) {
                     if (!seen.add(k)) continue
                     val oi = infoOf(k) ?: continue
-                    if (oi.isFolder) folders += oi else files += oi
+                    if (oi.isFolder) { folders += oi; folderCount++ } else files += oi
                 }
             }
         }
-        return files
+        return Listing(files, seen, folderCount, walk)
     }
 
-    suspend fun objectInfo(handle: Int): ObjectInfo? {
-        var lastBusy = false
+    /** Result of reading one ObjectInfo: the object, a handle the camera no longer knows, or no answer. */
+    sealed interface Lookup {
+        class Found(val info: ObjectInfo) : Lookup
+        data object Gone : Lookup
+        data object Unknown : Lookup
+    }
+
+    suspend fun lookup(handle: Int): Lookup {
         repeat(6) {
             try {
-                return client.objectInfo(handle)
+                return Lookup.Found(client.objectInfo(handle))
             } catch (e: PtpException) {
-                if (e.code == Ptp.RC_DEVICE_BUSY) { lastBusy = true; delay(350) } else return null
+                when (e.code) {
+                    Ptp.RC_DEVICE_BUSY -> delay(350)
+                    Ptp.RC_INVALID_OBJECT_HANDLE -> return Lookup.Gone
+                    else -> return Lookup.Unknown
+                }
             }
         }
-        if (lastBusy) LogBook.w("session", "相机持续忙碌，暂时跳过句柄 ${"%08X".format(handle)}")
-        return null
+        LogBook.w("session", "相机持续忙碌，暂时跳过句柄 ${"%08X".format(handle)}")
+        return Lookup.Unknown
     }
+
+    suspend fun objectInfo(handle: Int): ObjectInfo? = (lookup(handle) as? Lookup.Found)?.info
 
     suspend fun size64(oi: ObjectInfo): Long {
         if (!oi.sizeUnknown) return oi.compressedSize
