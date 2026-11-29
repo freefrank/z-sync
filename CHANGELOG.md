@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.0] - 2026-11-29
+
+Bluetooth is new and has not been tested against a real camera yet; please upload the log after trying it.
+
+### Added
+- Nikon's `libLsSec-jni.so` (from SnapBridge 2.13.3, private use) for the LSS challenge, session key and Wi-Fi credential decryption.
+- Bluetooth mode asks the camera over BLE to switch its Wi-Fi hotspot on and reads the SSID and password (WPA2/WPA3), then syncs originals over the hotspot.
+- Receive while the camera is off: with "Upload while off" on the camera, a switched-off camera's pending pictures come over Bluetooth Classic (PTP over RFCOMM with Nikon's framing, StartAutoTransfer / GetAutoTransferList / GetLssImage). 2 MP previews by default (`NAME_2MP.JPG`), originals optional; videos skipped; pictures already synced over Wi-Fi are only acknowledged.
+- Debug build: `LSS_TEST` and `BTC_TEST` broadcasts run the crypto and a whole Bluetooth session against the camera side of the same library.
+
+### Changed
+- Bluetooth pairing follows SnapBridge: 8-byte device id, client name, server name, model, serial, feature bits, then a fresh Classic bond (an old one, such as SnapBridge's, is removed). Pairing from 0.2.x must be redone; the earlier reimplemented handshake had the nonce words in the wrong order.
+
 ## [0.2.1] - 2026-11-29
 
 ### Changed

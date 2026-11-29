@@ -11,7 +11,8 @@
 - **三种连接方式**
   - **相机热点（AP）**：相机作为 Wi-Fi 热点。App 可以自动连接（保存 SSID 和密码后，系统弹一次确认），也可以用你已经连上的热点。热点没有互联网，App 会把连接绑定到这个网络上。
   - **同一局域网（STA）**：按已保存 IP、Bonjour `_ptp._tcp` 或扫描子网 15740 端口找到相机。支持尼康首次连接的配对：App 显示 4 位验证码，和相机屏幕核对后确认，App 自动重连。
-  - **蓝牙（实验）**：走尼康“连接智能设备”的 BLE 配对握手，并绑定经典蓝牙。这个模式下蓝牙负责发现相机，照片走相机热点传输。见[限制](#限制)。
+  - **蓝牙（实验）**：用尼康自己的 `libLsSec`（已打包，见[限制](#限制)）实现 SnapBridge 的 LSS 协议。App 通过 BLE 让相机打开 Wi-Fi 热点并读出 SSID 和密码，原图再走热点传输，不用在相机菜单里操作。
+- **相机关机后接收（实验）**：相机开启“关机时上传”后，关机的相机会广播“有待传照片”。App 通过 BLE 连上，打开经典蓝牙链路，按相机的待传列表逐张取图：默认 200 万像素小图（存为 `原名_2MP.JPG`），也可选原图（蓝牙很慢）。视频跳过。已经用 Wi-Fi 传过的照片只做确认，让相机清掉待传标记。
 - **文件类型可多选**：JPEG、HEIF（`.HIF`）、RAW（`.NEF`/`.NRW`）、视频。
 - **同步范围**：只同步新照片（第一次连接这台相机之后拍的），或整张卡。也可以在“相机”页带缩略图浏览，手动挑选下载。
 - **新照片自动到手**：三层检测，分别是 PTP ObjectAdded 事件、尼康 GetEvent 轮询，以及定时比对文件列表（兼作会话保活）。
@@ -29,7 +30,7 @@
 |---|---|
 | 相机热点 | 网络菜单 → 连接智能设备 → Wi-Fi 连接 → 建立。记下 SSID 和密码填到设置里，或在系统 Wi-Fi 设置里手动连上。 |
 | 同一局域网 | 网络菜单 → 连接到计算机 → 网络设置 → 新建配置 → 连上和手机相同的路由器。首次连接时核对 App 和相机上的验证码。 |
-| 蓝牙 | 网络菜单 → 连接智能设备 → 配对（蓝牙）→ 开始。在手机弹出的蓝牙配对框里确认数字。 |
+| 蓝牙 | 网络菜单 → 连接智能设备 → 配对（蓝牙）→ 开始，然后在 App 设置里点“开始蓝牙配对”，在手机弹出的蓝牙配对框里确认。要关机后接收，还要打开相机的“连接智能设备 → 关机时上传”和 App 的“相机关机后经蓝牙接收照片”。测试时请强行停止 SnapBridge，它占用同一个蓝牙服务。 |
 
 ## 安装
 
@@ -37,8 +38,9 @@
 
 ## 限制
 
-- **不支持经蓝牙传图。** SnapBridge 的 200 万像素“蓝牙传图”实际走经典蓝牙 RFCOMM 上的 PTP。建立这条链路的指令，以及 SnapBridge 经 BLE 拿到的 Wi-Fi 密码，都用尼康 native 库（`libLsSec`）算出的会话密钥加密。这部分没有复现，所以蓝牙模式下相机的 Wi-Fi 必须开着。
-- **相机关机后 Wi-Fi 连接一定会断开**，与“关机时上传”的设置无关。在 SnapBridge 里，这个选项走的是蓝牙：相机通过 BLE 唤醒手机，再经经典蓝牙传图，同样需要 `libLsSec` 的密钥。Z Sync 会等待，相机开机几秒内自动重连。
+- **蓝牙功能还没在真机上测过。** LSS 加密已经用同一个原生库的相机端核对过，经典蓝牙会话用模拟相机测过；但 BLE 通信流程、RFCOMM 帧格式、由哪一方发起连接，都还没在 Z6III 上验证。0.2.x 的蓝牙配对需要重做（旧握手是自己重写的，nonce 字的顺序错了）。
+- **`libLsSec-jni.so` 是尼康的库**，从 SnapBridge 2.13.3 复制，仅供个人使用。它负责认证、会话密钥和 Wi-Fi 密码解密。
+- **相机关机后 Wi-Fi 连接一定会断开。** Z Sync 会等待，相机开机几秒内自动重连；打开蓝牙接收时，关机时还没传的照片会走蓝牙。
 - 热点模式使用和 SnapBridge 相同的客户端身份（`00112233-4455-6677-8899-AABBCCDDEEFF`，“Android Device”）。局域网模式用每次安装生成的身份和相机配对。清除 App 数据后需要重新配对。
 - HIF 存到系统相册时扩展名会变成 `.HEIC`（格式相同），因为 Android 媒体库只保留它认识的扩展名。相册放不下的文件（如 N-RAW `.NEV`）会存到 `Download/<文件夹>`。想把所有文件放在一起并保留原名，请选自定义文件夹。
 
@@ -68,6 +70,6 @@ Release 签名从环境变量 `ZSYNC_KEYSTORE`、`ZSYNC_KEYSTORE_PASSWORD`、`ZS
 - PTP/IP 帧格式：CIPA DC-005；[libgphoto2](https://github.com/gphoto/libgphoto2) `camlibs/ptp2`；[airnef](https://github.com/horshack-dpreview/airnef)
 - 尼康 BLE 配对：[furble](https://github.com/gkoh/furble)、[nsg](https://github.com/hurui200320/nsg)
 - STA 配对（`0x952B` / `0x935A`）、Bonjour 发现和尼康机身的各种特殊情况：[zf-capture-one-helper](https://github.com/open-nikonz/zf-capture-one-helper)、[LutCameraPro](https://github.com/laodamanbaout/LutCameraPro-)、[Zync](https://github.com/sa1to-asuka/Zync)
-- 热点身份和命令顺序来自对 SnapBridge 2.13.3 的阅读。仓库不包含任何尼康代码或二进制文件。
+- 热点身份、LSS BLE 协议、经典蓝牙帧格式和自动传输命令来自对 SnapBridge 2.13.3 的阅读。仓库打包了该 APK 里尼康的 `libLsSec-jni.so`，不含其他尼康代码。
 
 本项目与尼康无关。Nikon、Z 和 SnapBridge 是株式会社尼康的商标。

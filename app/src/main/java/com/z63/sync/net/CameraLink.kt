@@ -61,7 +61,8 @@ class CameraLink(private val ctx: Context) {
      * Get the camera hotspot network. If [ssid] is set and the phone is not on it yet, ask the
      * system to join it (shows a one-tap system dialog). Returns null on timeout.
      */
-    suspend fun acquireAp(ssid: String, password: String, timeoutMs: Long = 45_000): CameraEndpoint? {
+    /** [security] as the camera reports it over BLE: 0 open, 1 WPA2, 2 WPA3, 3 WPA2/WPA3; -1 unknown (WPA2). */
+    suspend fun acquireAp(ssid: String, password: String, timeoutMs: Long = 45_000, security: Int = -1): CameraEndpoint? {
         // Already on a Wi-Fi network whose gateway answers PTP/IP? Use it as is.
         findWifiWithCamera()?.let { return it }
         if (ssid.isBlank()) {
@@ -76,8 +77,14 @@ class CameraLink(private val ctx: Context) {
             }
         }
         release()
+        val wpa3 = android.os.Build.VERSION.SDK_INT >= 30 &&
+            ctx.getSystemService(android.net.wifi.WifiManager::class.java)?.isWpa3SaeSupported == true
         val spec = WifiNetworkSpecifier.Builder().setSsid(ssid).apply {
-            if (password.isNotEmpty()) setWpa2Passphrase(password)
+            when {
+                password.isEmpty() || security == 0 -> Unit
+                security == 2 || (security == 3 && wpa3) -> setWpa3Passphrase(password)
+                else -> setWpa2Passphrase(password)
+            }
         }.build()
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)

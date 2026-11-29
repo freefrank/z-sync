@@ -11,7 +11,8 @@ An Android app that syncs photos from Nikon Z cameras (built for the Z6III) to t
 - **Three ways to connect**
   - **Camera hotspot (AP):** the camera is the Wi-Fi access point. The app can join it for you (saved SSID and password, one system prompt), or use the hotspot you already joined. Sockets are bound to that network even though it has no internet.
   - **Same router (STA):** finds the camera by saved IP, Bonjour `_ptp._tcp`, or a scan of port 15740 on the subnet. Handles Nikon's first-connection pairing: the app shows the 4-digit code, you compare it with the camera, then the app reconnects on its own.
-  - **Bluetooth (experimental):** pairs over BLE (the Nikon smart-device handshake) and bonds Bluetooth Classic. In this mode Bluetooth detects the camera, and photos move over the camera hotspot. See [Limits](#limits).
+  - **Bluetooth (experimental):** speaks SnapBridge's LSS protocol through Nikon's own `libLsSec` (bundled, see [Limits](#limits)). Over BLE the app asks the camera to switch its Wi-Fi hotspot on and reads the SSID and password, so originals then move over the hotspot without touching the camera menu.
+- **Receive while the camera is off (experimental).** With the camera's "Upload while off" on, a switched-off camera advertises that it has pictures; the app connects over BLE, opens the Bluetooth Classic link, and fetches each picture from the camera's transfer list: a 2 MP preview (saved as `NAME_2MP.JPG`) or, if chosen, the original (slow over Bluetooth). Videos are skipped. Pictures already synced over Wi-Fi are only acknowledged, so the camera clears them.
 - **Pick file types**, one or more: JPEG, HEIF (`.HIF`), RAW (`.NEF`/`.NRW`), video.
 - **Scope:** only new shots (taken after the first connection to that camera), or the whole card. You can also browse the card with thumbnails and download a hand-picked selection.
 - **New photos arrive on their own.** Three layers: PTP ObjectAdded events, Nikon GetEvent polling, and a periodic listing diff that also keeps the session alive.
@@ -29,7 +30,7 @@ An Android app that syncs photos from Nikon Z cameras (built for the Z6III) to t
 |---|---|
 | Hotspot | Network menu → Connect to smart device → Wi-Fi connection → establish. Note the SSID and password and enter them in Settings, or join the network in Android's Wi-Fi settings. |
 | Router | Network menu → Connect to computer → Network settings → Create profile → join the same router as the phone. On first connect, compare the code in the app with the one on the camera. |
-| Bluetooth | Network menu → Connect to smart device → Pairing (Bluetooth) → Start. Confirm the number in Android's Bluetooth pairing prompt. |
+| Bluetooth | Network menu → Connect to smart device → Pairing (Bluetooth) → Start, then tap "开始蓝牙配对" in Settings and confirm Android's Bluetooth pairing prompt. For receiving while off, also turn on Connect to smart device → Upload while off, and "相机关机后经蓝牙接收照片" in the app. Force-stop SnapBridge: it listens on the same Bluetooth service. |
 
 ## Install
 
@@ -37,8 +38,9 @@ Download the APK from [Releases](../../releases). Android 10 (API 29) or later.
 
 ## Limits
 
-- **No image transfer over Bluetooth.** SnapBridge sends its 2 MP "Bluetooth" images over Bluetooth Classic RFCOMM carrying PTP. Setting up that link, and the Wi-Fi credentials SnapBridge gets over BLE, are encrypted with a session key computed in Nikon's native library (`libLsSec`). That part is not reimplemented, so Bluetooth mode needs the camera's Wi-Fi to be on.
-- **The Wi-Fi link ends when the camera is switched off**, whatever "Upload while off" is set to. In SnapBridge that option works over Bluetooth: the camera wakes the phone over BLE and sends pictures over Bluetooth Classic, which needs the same `libLsSec` key. Z Sync waits instead, and reconnects a few seconds after the camera is switched on again.
+- **Bluetooth is untested against a real camera.** The LSS crypto was checked against the camera side of the same native library, and the Bluetooth Classic session against a simulated camera. The GATT conversation, the RFCOMM framing and who dials whom have not met a Z6III yet. Bluetooth pairing from 0.2.x must be redone (the old handshake was a reimplementation with the nonce words in the wrong order).
+- **`libLsSec-jni.so` is Nikon's library**, copied from SnapBridge 2.13.3 for private use. It does the challenge, the session key and the decryption of the Wi-Fi credentials.
+- **The Wi-Fi link ends when the camera is switched off.** Z Sync waits and reconnects a few seconds after the camera is switched on again; with Bluetooth receive on, pictures still pending at power-off come over Bluetooth.
 - Hotspot mode uses the same client identity SnapBridge presents (`00112233-4455-6677-8899-AABBCCDDEEFF`, "Android Device"). Router mode uses a per-install identity that the camera pairs with. Clearing app data means pairing again.
 - Store HIF in the gallery and the extension becomes `.HEIC` (same format), because Android's media store only keeps extensions it knows. Files the gallery cannot hold (such as N-RAW `.NEV`) go to `Download/<folder>`. To keep everything together with original names, pick a custom folder.
 
@@ -68,6 +70,6 @@ Release signing reads `ZSYNC_KEYSTORE`, `ZSYNC_KEYSTORE_PASSWORD`, `ZSYNC_KEY_AL
 - PTP/IP framing: CIPA DC-005; [libgphoto2](https://github.com/gphoto/libgphoto2) `camlibs/ptp2`; [airnef](https://github.com/horshack-dpreview/airnef)
 - Nikon BLE pairing: [furble](https://github.com/gkoh/furble), [nsg](https://github.com/hurui200320/nsg)
 - STA pairing (`0x952B` / `0x935A`), Bonjour discovery and Nikon quirks: [zf-capture-one-helper](https://github.com/open-nikonz/zf-capture-one-helper), [LutCameraPro](https://github.com/laodamanbaout/LutCameraPro-), [Zync](https://github.com/sa1to-asuka/Zync)
-- The AP identity and operation order come from reading SnapBridge 2.13.3. No Nikon code or binaries are included.
+- The AP identity, the LSS BLE protocol, the Bluetooth Classic framing and the auto-transfer operations come from reading SnapBridge 2.13.3. Nikon's `libLsSec-jni.so` from that APK is bundled; no other Nikon code is included.
 
 Not affiliated with Nikon. Nikon, Z and SnapBridge are trademarks of Nikon Corporation.

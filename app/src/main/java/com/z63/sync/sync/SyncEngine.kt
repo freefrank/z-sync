@@ -303,7 +303,7 @@ class SyncEngine(
             status(Phase.CONNECTING, "正在通过蓝牙请求相机开启 Wi-Fi…")
             val wifi = ble.openWifi(30_000)
             status(Phase.CONNECTING, "相机 Wi-Fi 已开启，正在连接 ${wifi.ssid}…")
-            link.acquireAp(wifi.ssid, wifi.passphrase)
+            link.acquireAp(wifi.ssid, wifi.passphrase, security = wifi.security)
         }
     }
 

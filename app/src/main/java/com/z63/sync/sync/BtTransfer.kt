@@ -28,6 +28,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -65,7 +69,7 @@ class BtTransfer(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var job: Job? = null
-    private val session = Mutex()
+    private val session get() = ble.radioLock
     private val adapter: BluetoothAdapter? get() = ctx.getSystemService(BluetoothManager::class.java)?.adapter
     @Volatile private var server: BluetoothServerSocket? = null
     @Volatile private var lastAttempt = 0L
@@ -92,23 +96,37 @@ class BtTransfer(
 
     // ------------------------------------------------------------------ triggers
 
-    /** Watches the camera's adverts; the auto-transfer flag means it has pictures for us. */
+    /**
+     * Watches the camera's adverts from one long low-power scan (restarted every 15 minutes, as
+     * SnapBridge does); the auto-transfer flag means it has pictures for us.
+     */
     private suspend fun advertLoop() {
+        var lastFlags = -1
         while (scope.isActive) {
             if (ble.saved() == null || adapter?.isEnabled != true) { delay(30_000); continue }
-            val ad = runCatching { ble.findSaved(10 * 60_000L, lowPower = true) }.getOrNull()
-            if (ad == null) continue
-            if (!(ad.autoTransfer || ad.btcCoopWait)) { delay(5_000); continue }
-            if (wifiBusy()) { delay(30_000); continue }
-            if (System.currentTimeMillis() - lastAttempt < 20_000) { delay(5_000); continue }
-            lastAttempt = System.currentTimeMillis()
-            LogBook.i("bt", "相机广播有待传照片（标志 0x%02X）".format(ad.flags))
-            runCatching { viaBle(ad) }.onFailure {
-                LogBook.w("bt", "蓝牙传图失败", it)
-                LogUploader.auto("bt")
-                msg("蓝牙传图失败：${it.message}")
+            val r = runCatching {
+                withTimeoutOrNull(15 * 60_000L) {
+                    ble.savedAdverts().buffer(1, BufferOverflow.DROP_OLDEST).collect { ad ->
+                        if (ad.flags != lastFlags) {
+                            lastFlags = ad.flags
+                            LogBook.i("bt", "相机广播标志 0x%02X（深睡 ${ad.deepSleep}，待传 ${ad.autoTransfer}，协同等待 ${ad.btcCoopWait}）".format(ad.flags))
+                        }
+                        if (!(ad.autoTransfer || ad.btcCoopWait) || wifiBusy()) return@collect
+                        if (System.currentTimeMillis() - lastAttempt < 20_000) return@collect
+                        lastAttempt = System.currentTimeMillis()
+                        LogBook.i("bt", "相机有待传照片，开始蓝牙接收")
+                        runCatching { viaBle(ad) }.onFailure {
+                            LogBook.w("bt", "蓝牙传图失败", it)
+                            LogUploader.auto("bt")
+                            msg("蓝牙传图失败：${it.message}")
+                        }
+                    }
+                }
             }
-            delay(5_000)
+            if (r.isFailure) {
+                LogBook.w("bt", "蓝牙扫描中断", r.exceptionOrNull())
+                delay(30_000) // never spin: scan starts are rate-limited
+            }
         }
     }
 
@@ -125,9 +143,12 @@ class BtTransfer(
             link.clearRequest(8)
             runCatching { link.read(NikonBle.POWER_CONTROL) }
             val cfg = link.connectionConfig()
-            LogBook.i("bt", "SPP 最大包 ${cfg.sppMax}，协同模式 ${saved.btcCooperation}")
+            // Read the feature bits live: a failed read at pairing would fix the wrong RFCOMM role.
+            val features = runCatching { NikonBle.le32(link.read(NikonBle.FEATURE)) }.getOrDefault(saved.features)
+            val coop = features and (1 shl 13) != 0
+            LogBook.i("bt", "SPP 最大包 ${cfg.sppMax}，功能 0x%08X，相机连入模式 $coop".format(features))
             val dev = ble.classicDevice() ?: throw IOException("相机未与手机经典蓝牙绑定，请重新蓝牙配对")
-            val socket = if (saved.btcCooperation) {
+            val socket = if (coop) {
                 // The camera dials in after the establishment write; listen before writing.
                 withContext(Dispatchers.IO) {
                     stopServer()
@@ -239,7 +260,7 @@ class BtTransfer(
                 }
             }
             LogBook.i("bt", "蓝牙自动传输结束，本次收到 $got 张")
-            msg(if (got > 0) "已经蓝牙收到 $got 张，等待相机" else "等待相机（关机后由蓝牙传图）")
+            msg("等待相机（关机后由蓝牙传图）")
         } finally {
             if (started && !c.isClosed) runCatching { c.transact(OC_AUTO_TRANSFER, intArrayOf(0x22), timeoutMs = 5000) }
             c.closeGracefully()
@@ -249,12 +270,19 @@ class BtTransfer(
     /** GetAutoTransferList 0x9521 [0]; entries are (handle u32, size u16 × 64000, skip u8, type u8). */
     private fun autoList(c: BtcClient): List<Entry> {
         val d = c.checked(OC_GET_AUTO_LIST, 0) ?: return emptyList()
-        if (d.size < 48) return emptyList()
+        if (d.size < 48) {
+            LogBook.w("bt", "待传列表过短 ${d.size} B：${d.joinToString("") { "%02x".format(it) }}")
+            return emptyList()
+        }
         val r = PtpReader(d)
         r.skip(8); r.u32(); r.skip(4); r.u32(); r.u32(); r.skip(16)
         val n = r.u32()
         r.u32()
-        if (n < 0 || n > (r.remaining / 8)) return emptyList()
+        if (n < 0 || n > (r.remaining / 8)) {
+            LogBook.w("bt", "待传列表格式不符（条目 $n，${d.size} B）：${d.copyOf(64).joinToString("") { "%02x".format(it) }}")
+            return emptyList()
+        }
+        if (n == 0) LogBook.i("bt", "待传列表为空（${d.size} B）")
         return List(n) {
             val h = r.u32()
             val sz = r.u16() * 64000L
@@ -277,13 +305,21 @@ class BtTransfer(
         if (history.isDone(key)) {
             // Already here from Wi-Fi: let the camera clear it with the smallest image it has.
             LogBook.i("bt", "${oi.fileName} 已同步过，只让相机清除待传标记")
-            runCatching { c.transact(OC_GET_LSS_IMAGE, intArrayOf(e.handle, 1, 0), timeoutMs = 60_000) }
+            val small = runCatching { c.transact(OC_GET_LSS_IMAGE, intArrayOf(e.handle, 1, 0), timeoutMs = 60_000) }.getOrNull()
+            if (small?.ok() != true) {
+                LogBook.i("bt", "VGA 小图不可用（${small?.code?.let { Ptp.opName(it) }}），改取 2MP 后丢弃")
+                runCatching { c.transact(OC_GET_LSS_IMAGE, intArrayOf(e.handle, 3, 0), timeoutMs = 60_000) }
+            }
             return false
         }
         val t0 = System.currentTimeMillis()
         val data: ByteArray? = if (original) null else {
             val r = c.transact(OC_GET_LSS_IMAGE, intArrayOf(e.handle, 3, 0), timeoutMs = 60_000)
-            if (r.ok()) r.data else { LogBook.i("bt", "${oi.fileName} 无 2MP 图（${Ptp.opName(r.code)}），改传原图"); null }
+            when {
+                r.ok() && r.complete && r.data != null -> r.data
+                r.ok() -> throw IOException("${oi.fileName} 小图数据不完整")
+                else -> { LogBook.i("bt", "${oi.fileName} 无 2MP 图（${Ptp.opName(r.code)}），改传原图"); null }
+            }
         }
         val name = if (data != null) previewName(oi.fileName) else oi.fileName
         val sub = writer.subPath(settings, kind ?: FileKind.JPEG, oi.captureDate)

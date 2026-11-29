@@ -129,7 +129,7 @@ class BtcClient(private val input: InputStream, private val output: OutputStream
 
     // ------------------------------------------------------------------ PTP
 
-    class Response(val code: Int, val params: IntArray, val data: ByteArray?) {
+    class Response(val code: Int, val params: IntArray, val data: ByteArray?, val complete: Boolean = true) {
         fun ok() = code == Ptp.RC_OK
     }
 
@@ -176,9 +176,10 @@ class BtcClient(private val input: InputStream, private val output: OutputStream
                     r.u32(); r.u16()
                     val code = r.u16(); r.u32()
                     val rp = IntArray(minOf(5, r.remaining / 4)) { r.u32() }
-                    if (expected > 0 && received != expected) LogBook.w("btc", "数据长度不符：期望 $expected，收到 $received")
+                    val complete = expected <= 0 || received == expected
+                    if (!complete) LogBook.w("btc", "数据长度不符：期望 $expected，收到 $received")
                     if (op == Ptp.OC_OPEN_SESSION && (code == Ptp.RC_OK || code == Ptp.RC_SESSION_ALREADY_OPEN)) sessionOpen = true
-                    return@withLock Response(code, rp, collected?.toByteArray())
+                    return@withLock Response(code, rp, collected?.toByteArray(), complete)
                 }
             }
         }

@@ -24,7 +24,10 @@ import com.z63.sync.ble.LsSec.Companion.hex
 import com.z63.sync.sync.LogBook
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -88,8 +91,11 @@ class NikonBle(private val ctx: Context) {
 
     private val prefs = ctx.getSharedPreferences("ble2", Context.MODE_PRIVATE)
     private val adapter: BluetoothAdapter? get() = ctx.getSystemService(BluetoothManager::class.java)?.adapter
-    /** One GATT conversation at a time: the native cipher state is global. */
-    private val linkLock = Mutex()
+    /**
+     * One radio conversation at a time, BLE or Classic: libLsSec keeps a single global state, so
+     * every sequence from init to snapshot/decrypt must run under this lock.
+     */
+    val radioLock = Mutex()
 
     init {
         // 0.1/0.2 used a different identity scheme that never reached a session key.
@@ -189,6 +195,28 @@ class NikonBle(private val ctx: Context) {
 
     /** The registered camera's advert (it carries our client id). */
     suspend fun findSaved(timeoutMs: Long, lowPower: Boolean = false): Advert? = scanOnce(timeoutMs, lowPower) { isOurs(it) }
+
+    /**
+     * Adverts of the registered camera from one long-running low-power scan. Android refuses more
+     * than five scan starts in 30 s, so watchers keep a single scan open instead of polling.
+     */
+    fun savedAdverts(): Flow<Advert> = callbackFlow {
+        val scanner = adapter?.takeIf { it.isEnabled }?.bluetoothLeScanner ?: throw java.io.IOException("蓝牙未开启")
+        val filters = listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE)).build())
+        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_POWER).build()
+        val cb = object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: ScanResult) {
+                val a = parseAdvert(result)
+                if (isOurs(a)) trySend(a)
+            }
+
+            override fun onScanFailed(errorCode: Int) {
+                close(java.io.IOException("扫描失败 $errorCode"))
+            }
+        }
+        scanner.startScan(filters, settings, cb)
+        awaitClose { runCatching { scanner.stopScan(cb) } }
+    }
 
     // ------------------------------------------------------------------ GATT
 
@@ -290,6 +318,7 @@ class NikonBle(private val ctx: Context) {
             val raw = read(CONNECTION_CONFIGURATION)
             if (raw.isEmpty()) throw java.io.IOException("连接配置为空")
             val flags = raw[0].toInt() and 0xFF
+            LogBook.i("ble", "连接配置：标志 0x%02X 长度 ${raw.size}".format(flags))
             var off = 1
             var wifi: WifiCredentials? = null
             if (flags and 1 != 0 && raw.size >= 98) {
@@ -425,10 +454,12 @@ class NikonBle(private val ctx: Context) {
      * First-time pairing. The camera must be in Network menu → Connect to smart device → Pairing.
      * BLE challenge, our name, the camera's name/model/serial/features, then the Classic bond.
      */
-    suspend fun pair() = linkLock.withLock {
+    suspend fun pair() = radioLock.withLock {
         try {
             _state.value = State.Busy("正在搜索配对中的相机…")
-            val ad = scanOnce(60_000) { !isOurs(it) } ?: throw java.io.IOException("未发现处于配对状态的相机")
+            // Like SnapBridge's pairing scan: any LSS camera; the one in pairing mode answers the challenge.
+            val ad = scanOnce(60_000) { true } ?: throw java.io.IOException("未发现处于配对状态的相机")
+            LogBook.i("ble", "配对扫描：${ad.name} 标志 0x%02X 客户端 ${ad.clientId?.hex()}".format(ad.flags))
             _state.value = State.Busy("发现 ${ad.name ?: "相机"}，正在认证…")
             val saved = open(ad.device).use { link ->
                 link.write(CLIENT_DEVICE_NAME, padded("Android_$clientName", 32))
@@ -453,10 +484,18 @@ class NikonBle(private val ctx: Context) {
         }
     }
 
-    /** Classic bond with the camera's BR/EDR identity (found by name); returns its address. */
+    /**
+     * Classic bond with the camera's BR/EDR identity (found by name); returns its address. An old
+     * bond (for example SnapBridge's) is removed first, as SnapBridge does: the camera re-keys on
+     * every pairing, so a stale bond would make the RFCOMM link fail later.
+     */
     private suspend fun bondClassic(camName: String): String? {
         val a = adapter ?: return null
-        a.bondedDevices.firstOrNull { it.name == camName }?.let { return it.address }
+        a.bondedDevices.filter { it.name == camName }.forEach { old ->
+            LogBook.i("ble", "移除旧的经典蓝牙绑定 ${old.address}")
+            runCatching { old.javaClass.getMethod("removeBond").invoke(old) }
+            withTimeoutOrNull(10_000) { while (old.bondState != BluetoothDevice.BOND_NONE) delay(300) }
+        }
         val found = CompletableDeferred<BluetoothDevice?>()
         val rx = object : BroadcastReceiver() {
             override fun onReceive(c: Context, i: Intent) {
@@ -519,7 +558,7 @@ class NikonBle(private val ctx: Context) {
      * Asks the saved camera to turn its Wi-Fi access point on and returns the credentials
      * (decrypted with the session key). The camera has to be on or in standby nearby.
      */
-    suspend fun openWifi(timeoutMs: Long = 30_000): WifiCredentials = linkLock.withLock {
+    suspend fun openWifi(timeoutMs: Long = 30_000): WifiCredentials = radioLock.withLock {
         saved() ?: throw java.io.IOException("请先在设置里完成蓝牙配对")
         var ad = findSaved(timeoutMs) ?: throw java.io.IOException("蓝牙未发现相机（相机关机或不在附近）")
         ad = wakeIfNeeded(ad)
