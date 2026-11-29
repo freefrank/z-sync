@@ -31,6 +31,9 @@ enum class FileKind(val label: String, val extensions: Set<String>) {
     }
 }
 
+/** What the camera sends over Bluetooth while it is off. */
+enum class BtImageSize { PREVIEW, ORIGINAL }
+
 /** Which photos a sync run should consider. */
 enum class SyncScope { NEW_ONLY, ALL }
 
@@ -61,6 +64,9 @@ data class AppSettings(
     val bleName: String = "",
     /** Upload the log to the receiver after connection errors and crashes. */
     val logAutoUpload: Boolean = true,
+    /** Receive pictures over Bluetooth after the camera is switched off ("upload while off"). */
+    val btBackground: Boolean = false,
+    val btSize: BtImageSize = BtImageSize.PREVIEW,
 )
 
 private val Context.store: DataStore<Preferences> by preferencesDataStore(name = "settings")
@@ -85,6 +91,8 @@ class SettingsRepo(private val ctx: Context) {
         val bleAddr = stringPreferencesKey("ble_addr")
         val bleName = stringPreferencesKey("ble_name")
         val logAuto = booleanPreferencesKey("log_auto")
+        val btBackground = booleanPreferencesKey("bt_background")
+        val btSize = stringPreferencesKey("bt_size")
     }
 
     val flow: Flow<AppSettings> = ctx.store.data.map { parse(it) }
@@ -113,6 +121,8 @@ class SettingsRepo(private val ctx: Context) {
             bleAddress = p[K.bleAddr].orEmpty(),
             bleName = p[K.bleName].orEmpty(),
             logAutoUpload = p[K.logAuto] ?: d.logAutoUpload,
+            btBackground = p[K.btBackground] ?: d.btBackground,
+            btSize = p[K.btSize]?.let { runCatching { BtImageSize.valueOf(it) }.getOrNull() } ?: d.btSize,
         )
     }
 
@@ -144,6 +154,8 @@ class SettingsRepo(private val ctx: Context) {
             p[K.bleAddr] = n.bleAddress
             p[K.bleName] = n.bleName
             p[K.logAuto] = n.logAutoUpload
+            p[K.btBackground] = n.btBackground
+            p[K.btSize] = n.btSize.name
         }
     }
 }

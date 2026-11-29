@@ -172,6 +172,11 @@ class SyncEngine(
 
     val isRunning get() = loopJob?.isActive == true
 
+    /** A file saved outside the Wi-Fi session (Bluetooth), shown with the others. */
+    fun recordExternal(name: String) {
+        _state.update { it.copy(done = it.done + 1, recent = (listOf(name) + it.recent).take(30)) }
+    }
+
     fun resetParallel() = identity.resetParallel()
 
     fun answerPairing(ok: Boolean) { pairingAnswer?.complete(ok) }
@@ -292,13 +297,13 @@ class SyncEngine(
         LinkMode.AP -> link.acquireAp(settings.apSsid, settings.apPassword)
         LinkMode.STA -> link.findSta(settings.staHost, sweep = settings.staHost.isBlank() || forceDiscovery)
         LinkMode.BLE -> {
-            // Bluetooth finds the camera (it advertises while powered on); photos still go over its
-            // hotspot, because SnapBridge's Bluetooth image path depends on Nikon's native crypto.
-            if (ble.saved() == null) throw java.io.IOException("请先在设置里完成蓝牙配对")
-            status(Phase.CONNECTING, "正在通过蓝牙查找相机…")
-            if (!ble.reconnect(30_000)) throw java.io.IOException("蓝牙未发现相机（相机关机或不在附近）")
-            status(Phase.CONNECTING, "蓝牙已发现相机，正在连接相机 Wi-Fi…")
-            link.acquireAp(settings.apSsid, settings.apPassword)
+            // Over BLE the camera turns its Wi-Fi access point on and hands us the credentials
+            // (encrypted with the LSS session key); originals then go over that hotspot.
+            link.findWifiOrNull()?.let { return it }
+            status(Phase.CONNECTING, "正在通过蓝牙请求相机开启 Wi-Fi…")
+            val wifi = ble.openWifi(30_000)
+            status(Phase.CONNECTING, "相机 Wi-Fi 已开启，正在连接 ${wifi.ssid}…")
+            link.acquireAp(wifi.ssid, wifi.passphrase)
         }
     }
 

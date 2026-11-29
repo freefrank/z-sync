@@ -26,7 +26,8 @@ fun BleSection(act: MainActivity, app: App) {
             NikonBle.State.Idle -> Text("未配对", style = MaterialTheme.typography.bodyMedium)
             is NikonBle.State.Busy -> Text(s.msg, style = MaterialTheme.typography.bodyMedium)
             is NikonBle.State.Paired -> Text(
-                "已配对：${s.saved.name}" + if (s.saved.serial.isNotBlank()) "（${s.saved.serial}）" else "",
+                "已配对：${s.saved.name}" + (if (s.saved.serial.isNotBlank()) "（${s.saved.serial}）" else "") +
+                    if (s.saved.btcAddress.isBlank()) "，经典蓝牙未绑定" else "",
                 style = MaterialTheme.typography.bodyMedium,
             )
             is NikonBle.State.Failed -> Text("失败：${s.msg}", color = MaterialTheme.colorScheme.error)
@@ -36,14 +37,15 @@ fun BleSection(act: MainActivity, app: App) {
                 enabled = st !is NikonBle.State.Busy,
                 onClick = {
                     act.requestBasePermissions(withBluetooth = true)
-                    scope.launch { runCatching { ble.pair(app.identityName) } }
+                    scope.launch { runCatching { ble.pair() } }
                 },
             ) { Text(if (st is NikonBle.State.Paired) "重新配对" else "开始蓝牙配对") }
             if (st is NikonBle.State.Paired) TextButton(onClick = { ble.forget() }) { Text("忘记相机") }
         }
         Hint(
-            "相机：网络菜单 → 连接智能设备 → 配对（蓝牙）→ 开始。配对握手完成后手机会弹出经典蓝牙配对框，" +
-                "核对数字后确认。蓝牙模式下 App 用蓝牙发现相机，再连相机 Wi-Fi 传原图；相机端仍需开启 Wi-Fi。",
+            "相机：网络菜单 → 连接智能设备 → 配对（蓝牙）→ 开始。认证完成后手机会弹出经典蓝牙配对框，确认即可。" +
+                "蓝牙模式下 App 通过蓝牙让相机打开 Wi-Fi 热点并自动连接，原图走 Wi-Fi。" +
+                "0.3.0 起认证改用尼康原生库，之前版本的蓝牙配对需要重做。",
         )
     }
 }

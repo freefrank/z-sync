@@ -59,6 +59,14 @@ class SyncService : LifecycleService() {
                 if (on) acquireLocks() else releaseLocks()
             }
         }
+        lifecycleScope.launch {
+            // Bluetooth background receive runs alongside resident sync when the user enabled it.
+            val watching = engine.state.map { it.running && it.watch }.distinctUntilChanged()
+            val bt = App.instance.settings.flow.map { it.btBackground }.distinctUntilChanged()
+            combine(watching, bt) { w, b -> w && b }.distinctUntilChanged().collect { on ->
+                if (on) App.instance.bt.start() else App.instance.bt.stop()
+            }
+        }
     }
 
     private fun startInForeground(s: SyncState) {
@@ -75,6 +83,7 @@ class SyncService : LifecycleService() {
             ACTION_STOP -> {
                 setWanted(this, null)
                 engine.stop()
+                App.instance.bt.stop()
                 releaseLocks()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -118,6 +127,7 @@ class SyncService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        App.instance.bt.stop()
         releaseLocks()
         super.onDestroy()
     }

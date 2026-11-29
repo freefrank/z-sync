@@ -20,6 +20,13 @@ class App : Application() {
     val identityName: String get() = identity.name
     val ble: NikonBle by lazy { NikonBle(this) }
     val engine: SyncEngine by lazy { SyncEngine(this, settings, history, writer, identity, ble) }
+    val bt: com.z63.sync.sync.BtTransfer by lazy {
+        com.z63.sync.sync.BtTransfer(
+            this, settings, history, writer, ble,
+            wifiBusy = { engine.state.value.connections > 0 },
+            onSaved = { engine.recordExternal(it) },
+        )
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -30,6 +37,7 @@ class App : Application() {
         LogBook.init(this)
         LogUploader.installCrashHandler()
         LogUploader.onAppStart()
+        Thread { LogBook.i("lssec", "LsSec：" + com.z63.sync.ble.LsSec.probe()) }.start()
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(CH_SERVICE, "同步服务", NotificationManager.IMPORTANCE_LOW).apply {

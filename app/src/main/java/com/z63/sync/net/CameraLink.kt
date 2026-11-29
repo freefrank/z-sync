@@ -114,6 +114,9 @@ class CameraLink(private val ctx: Context) {
     suspend fun reachable(host: String): Boolean =
         host.isNotBlank() && probe(host, currentWifi()?.socketFactory ?: SocketFactory.getDefault(), 1500)
 
+    /** Camera hotspot the phone is already on, if any. */
+    suspend fun findWifiOrNull(): CameraEndpoint? = findWifiWithCamera()
+
     /** True when the phone is on a Wi-Fi network whose gateway answers PTP/IP (camera hotspot). */
     suspend fun cameraHotspotUp(): Boolean = findWifiWithCamera() != null
 

@@ -154,6 +154,24 @@ fun SettingsScreen(act: MainActivity, app: App) {
 
         Section("蓝牙")
         BleSection(act, app)
+        Toggle("相机关机后经蓝牙接收照片（需开启常驻同步）", s.btBackground) { v ->
+            if (v) act.requestBasePermissions(withBluetooth = true)
+            upd { it.copy(btBackground = v) }
+        }
+        if (s.btBackground) {
+            Choice("2MP 小图（快，约十几秒一张）", s.btSize == com.z63.sync.data.BtImageSize.PREVIEW) {
+                upd { it.copy(btSize = com.z63.sync.data.BtImageSize.PREVIEW) }
+            }
+            Choice("原图（慢，JPEG 约 1 分钟一张，RAW 不建议）", s.btSize == com.z63.sync.data.BtImageSize.ORIGINAL) {
+                upd { it.copy(btSize = com.z63.sync.data.BtImageSize.ORIGINAL) }
+            }
+            val bt by app.bt.status.collectAsState()
+            Hint("状态：${bt.message}" + if (bt.received > 0) "，已收到 ${bt.received} 张" else "")
+        }
+        Hint(
+            "相机端需开启：网络菜单 → 连接智能设备 → 关机时上传。小图存为“原名_2MP.JPG”，" +
+                "之后用 Wi-Fi 同步时原图照常传输；已经用 Wi-Fi 传过的照片，蓝牙只让相机清除待传标记。",
+        )
 
         Section("后台与保活")
         Toggle("连上相机时保持唤醒（WakeLock + Wi-Fi 高性能锁）", s.keepAliveWakeLock) { v -> upd { it.copy(keepAliveWakeLock = v) } }
