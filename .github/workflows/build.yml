@@ -69,7 +69,7 @@ jobs:
         run: |
           v="${{ steps.ver.outputs.name }}"
           awk -v v="$v" '
-            $0 ~ "^## \[?"v"\]?" {p=1; next}
+            index($0, "## [" v "]") == 1 || index($0, "## " v) == 1 {p=1; next}
             p && /^## / {exit}
             p {print}
           ' CHANGELOG.md > notes.md

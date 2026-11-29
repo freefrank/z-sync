@@ -98,6 +98,7 @@ class PtpIpTest {
         s.confirmPairing()
         assertTrue(c.paired)
         s.close()
+        Thread.sleep(200) // the fake camera frees its single command slot asynchronously
         val s2 = session(c)
         assertFalse(s2.restricted)
         assertEquals(1, runBlocking { s2.listHandles() }.size)
