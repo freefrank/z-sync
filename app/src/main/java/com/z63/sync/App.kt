@@ -9,6 +9,7 @@ import com.z63.sync.data.Identity
 import com.z63.sync.ble.NikonBle
 import com.z63.sync.data.SettingsRepo
 import com.z63.sync.sync.LogBook
+import com.z63.sync.sync.LogUploader
 import com.z63.sync.sync.SyncEngine
 
 class App : Application() {
@@ -27,6 +28,8 @@ class App : Application() {
         history = HistoryDb(this)
         writer = DestinationWriter(this)
         LogBook.init(this)
+        LogUploader.installCrashHandler()
+        LogUploader.onAppStart()
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(CH_SERVICE, "同步服务", NotificationManager.IMPORTANCE_LOW).apply {

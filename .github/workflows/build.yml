@@ -48,6 +48,7 @@ jobs:
           ZSYNC_KEYSTORE_PASSWORD: ${{ secrets.ZSYNC_KEYSTORE_PASSWORD }}
           ZSYNC_KEY_ALIAS: ${{ secrets.ZSYNC_KEY_ALIAS }}
           ZSYNC_KEY_PASSWORD: ${{ secrets.ZSYNC_KEY_PASSWORD }}
+          ZSYNC_LOG_TOKEN: ${{ secrets.ZSYNC_LOG_TOKEN }}
           VERSION_CODE: ${{ github.run_number }}
           VERSION_NAME: ${{ steps.ver.outputs.name }}
         run: ./gradlew --no-daemon testDebugUnitTest assembleRelease

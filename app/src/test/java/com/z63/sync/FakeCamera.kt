@@ -214,6 +214,12 @@ class FakeCamera(
         if (flush) out.flush()
     }
 
+    /** Simulates Wi-Fi loss: drops every open connection but keeps listening. */
+    fun dropConnections() {
+        sockets.forEach { runCatching { it.close() } }
+        sockets.clear()
+    }
+
     override fun close() {
         runCatching { server.close() }
         sockets.forEach { runCatching { it.close() } }

@@ -4,12 +4,13 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import com.z63.sync.ptp.ObjectInfo
 
 /**
  * Remembers every file that reached the destination, so re-syncs skip duplicates even after the
  * camera renumbers handles (handles are per-session, so the key is built from stable metadata).
  */
-class HistoryDb(ctx: Context) : SQLiteOpenHelper(ctx, "history.db", null, 1) {
+class HistoryDb(ctx: Context) : SQLiteOpenHelper(ctx, "history.db", null, 2) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -23,9 +24,112 @@ class HistoryDb(ctx: Context) : SQLiteOpenHelper(ctx, "history.db", null, 1) {
                 ts INTEGER NOT NULL)"""
         )
         db.execSQL("CREATE TABLE camera(id TEXT PRIMARY KEY, since TEXT NOT NULL)")
+        createObjects(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) createObjects(db)
+    }
+
+    private fun createObjects(db: SQLiteDatabase) {
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS object(
+                camera TEXT NOT NULL,
+                handle INTEGER NOT NULL,
+                storage INTEGER NOT NULL,
+                format INTEGER NOT NULL,
+                csize INTEGER NOT NULL,
+                size INTEGER NOT NULL,
+                tformat INTEGER NOT NULL,
+                tsize INTEGER NOT NULL,
+                w INTEGER NOT NULL,
+                h INTEGER NOT NULL,
+                parent INTEGER NOT NULL,
+                assoc INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                captured TEXT NOT NULL,
+                modified TEXT NOT NULL,
+                PRIMARY KEY(camera, handle))"""
+        )
+    }
+
+    // ------------------------------------------------------------------ object metadata cache
+
+    /**
+     * ObjectInfo per camera and handle, kept across sessions so a reconnect only reads new
+     * handles. The caller verifies a sample against the camera before trusting it.
+     */
+    @Synchronized
+    fun loadObjects(camera: String): Map<Int, Pair<ObjectInfo, Long>> =
+        readableDatabase.rawQuery(
+            "SELECT handle,storage,format,csize,size,tformat,tsize,w,h,parent,assoc,name,captured,modified FROM object WHERE camera=?",
+            arrayOf(camera),
+        ).use { c ->
+            buildMap {
+                while (c.moveToNext()) {
+                    val h = c.getLong(0).toInt()
+                    val oi = ObjectInfo(
+                        handle = h, storageId = c.getLong(1).toInt(), format = c.getInt(2),
+                        compressedSize = c.getLong(3), thumbFormat = c.getInt(5), thumbSize = c.getLong(6),
+                        width = c.getInt(7), height = c.getInt(8), parent = c.getLong(9).toInt(),
+                        associationType = c.getInt(10), fileName = c.getString(11),
+                        captureDate = c.getString(12), modificationDate = c.getString(13),
+                    )
+                    put(h, oi to c.getLong(4))
+                }
+            }
+        }
+
+    @Synchronized
+    fun putObjects(camera: String, items: Collection<Pair<ObjectInfo, Long>>) {
+        if (items.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val st = db.compileStatement("INSERT OR REPLACE INTO object VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+            for ((oi, size) in items) {
+                st.clearBindings()
+                st.bindString(1, camera)
+                st.bindLong(2, oi.handle.toLong() and 0xFFFFFFFFL)
+                st.bindLong(3, oi.storageId.toLong() and 0xFFFFFFFFL)
+                st.bindLong(4, oi.format.toLong())
+                st.bindLong(5, oi.compressedSize)
+                st.bindLong(6, size)
+                st.bindLong(7, oi.thumbFormat.toLong())
+                st.bindLong(8, oi.thumbSize)
+                st.bindLong(9, oi.width.toLong())
+                st.bindLong(10, oi.height.toLong())
+                st.bindLong(11, oi.parent.toLong() and 0xFFFFFFFFL)
+                st.bindLong(12, oi.associationType.toLong())
+                st.bindString(13, oi.fileName)
+                st.bindString(14, oi.captureDate)
+                st.bindString(15, oi.modificationDate)
+                st.executeInsert()
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    fun deleteObjects(camera: String, handles: Collection<Int>) {
+        if (handles.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            handles.forEach { db.delete("object", "camera=? AND handle=?", arrayOf(camera, (it.toLong() and 0xFFFFFFFFL).toString())) }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    fun clearObjects(camera: String? = null) {
+        if (camera == null) writableDatabase.delete("object", null, null)
+        else writableDatabase.delete("object", "camera=?", arrayOf(camera))
+    }
 
     @Synchronized
     fun isDone(key: String): Boolean =

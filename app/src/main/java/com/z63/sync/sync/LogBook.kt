@@ -75,4 +75,20 @@ object LogBook {
     }
 
     fun clearUi() { _lines.value = emptyList() }
+
+    /** Waits until queued lines are on disk. */
+    fun flush() {
+        runCatching { io.submit {}.get(3, java.util.concurrent.TimeUnit.SECONDS) }
+    }
+
+    /** Synchronous write for the crash handler, where the executor may never run again. */
+    fun crash(t: Throwable) {
+        val f = file ?: return
+        runCatching {
+            FileWriter(f, true).use { w ->
+                w.append(format(Line(System.currentTimeMillis(), 'E', "crash", "未捕获异常 ${Thread.currentThread().name}"))).append('\n')
+                w.append(t.stackTraceToString()).append('\n')
+            }
+        }
+    }
 }

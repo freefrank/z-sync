@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.0] - 2026-11-29
+
+### Changed
+- File metadata is kept across connections. After the first sync, a reconnect or a new shot only reads the files the camera did not have before, instead of every file on the card. A few stored entries are checked against the camera on each connect; a card swap or renumbering triggers a full read.
+
+### Added
+- Log upload to a Cloudflare Worker (`server/log-worker`): "上传日志" on the Log tab, and automatic upload after connection errors (at most every 10 minutes) and after a crash. Can be turned off in Settings.
+
 ## [0.1.0] - 2026-11-28
 
 First release. Not yet tested against a real camera; please report results with an exported log.

@@ -167,6 +167,8 @@ fun SettingsScreen(act: MainActivity, app: App) {
         Hint("App 以前台服务运行，划掉最近任务也不会停止。界面重新打开时直接接上正在进行的传输，不会重启连接。")
 
         Section("记录")
+        Toggle("出错或闪退后自动上传日志", s.logAutoUpload) { v -> upd { it.copy(logAutoUpload = v) } }
+        Hint("日志发到开发者的服务器，用来排查连接问题。也可以在“日志”页手动上传。")
         Text("已记录 $historyCount 个已传文件", style = MaterialTheme.typography.bodySmall)
         TextButton(onClick = { confirmClear = true }) { Text("清除传输记录") }
         if (confirmClear) {

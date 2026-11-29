@@ -15,7 +15,16 @@ android {
         minSdk = 29
         targetSdk = 34
         versionCode = (System.getenv("VERSION_CODE") ?: "1").toInt()
-        versionName = System.getenv("VERSION_NAME") ?: "0.1.0"
+        versionName = System.getenv("VERSION_NAME") ?: "0.2.0"
+        // Log receiver (server/log-worker). The token only allows uploads, not reading.
+        val logProps = Properties().apply {
+            val f = File(System.getProperty("user.home"), ".android/zsync-release.properties")
+            if (f.exists()) f.inputStream().use { load(it) }
+        }
+        val logUrl = System.getenv("ZSYNC_LOG_URL") ?: logProps.getProperty("logUrl") ?: "https://zsync.zkx.ca"
+        val logToken = System.getenv("ZSYNC_LOG_TOKEN") ?: logProps.getProperty("logToken") ?: ""
+        buildConfigField("String", "LOG_URL", "\"$logUrl\"")
+        buildConfigField("String", "LOG_TOKEN", "\"$logToken\"")
     }
 
     // Release signing: CI passes ZSYNC_* env vars; locally ~/.android/zsync-release.properties.
@@ -56,6 +65,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
     testOptions {
         unitTests.isReturnDefaultValues = true

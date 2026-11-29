@@ -6,3 +6,8 @@ local.properties
 .kotlin/
 captures/
 *.apk
+
+# Cloudflare worker
+server/log-worker/.dev.vars
+server/log-worker/.wrangler/
+server/log-worker/node_modules/

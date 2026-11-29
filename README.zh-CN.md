@@ -20,6 +20,7 @@
 - **保存位置**：系统相册（`Pictures/<文件夹>`，不需要存储权限），或任意自选文件夹（SD 卡、U 盘）。可按拍摄日期、按类型分子文件夹。
 - **跳过重复**：本地记录已传文件，并检查目标位置有没有同名同大小的文件，清除记录后也不会全部重传。（重装后，系统相册里的旧文件对新安装的 App 不可见，这项检查会失效；自定义文件夹不受影响。）双卡槽备份的相同照片只传一次；名字相同但内容不同的照片另存新名，不会覆盖。
 - **失败不死循环**：同一文件连续失败 3 次后暂停重试，可在“相机”页手动重选；手机存储满时暂停队列，不会反复重下。
+- **增量读取文件列表**：按相机保存文件信息。第一次同步之后，重连或拍新照片只读取新增的文件。每次连接会抽查几条保存的信息，发现换卡或编号变化就重新完整读取。
 - **后台常驻**：前台服务（`connectedDevice|dataSync`），划掉最近任务也继续运行。可选 WakeLock 和 Wi-Fi 高性能锁（只在连上相机时持有）、关闭电池优化入口、开机自启。界面只观察服务状态，重新打开 App 会直接接上正在进行的传输，不会重启连接。
 
 ## 相机设置（Z6III）
@@ -39,6 +40,17 @@
 - **不支持经蓝牙传图。** SnapBridge 的 200 万像素“蓝牙传图”实际走经典蓝牙 RFCOMM 上的 PTP。建立这条链路的指令，以及 SnapBridge 经 BLE 拿到的 Wi-Fi 密码，都用尼康 native 库（`libLsSec`）算出的会话密钥加密。这部分没有复现，所以蓝牙模式下相机的 Wi-Fi 必须开着。
 - 热点模式使用和 SnapBridge 相同的客户端身份（`00112233-4455-6677-8899-AABBCCDDEEFF`，“Android Device”）。局域网模式用每次安装生成的身份和相机配对。清除 App 数据后需要重新配对。
 - HIF 存到系统相册时扩展名会变成 `.HEIC`（格式相同），因为 Android 媒体库只保留它认识的扩展名。相册放不下的文件（如 N-RAW `.NEV`）会存到 `Download/<文件夹>`。想把所有文件放在一起并保留原名，请选自定义文件夹。
+
+## 日志上传
+
+“日志”页可以把日志发到一个小型 Cloudflare Worker（`server/log-worker`，存在 KV 里，保留 30 天）。连接出错（最多每 10 分钟一次）或闪退后，App 也会自动上传，可在设置里关闭。上传 token 在构建时从 `ZSYNC_LOG_TOKEN`（或 `~/.android/zsync-release.properties` 里的 `logToken`）写入；读取日志需要另一个 token：
+
+```
+curl -H "Authorization: Bearer $READ_TOKEN" https://zsync.zkx.ca/logs
+curl -H "Authorization: Bearer $READ_TOKEN" https://zsync.zkx.ca/logs/<key>
+```
+
+在 `server/log-worker` 里运行 `npx wrangler deploy` 部署，再设置 `UPLOAD_TOKEN` 和 `READ_TOKEN` 两个 secret。
 
 ## 构建
 

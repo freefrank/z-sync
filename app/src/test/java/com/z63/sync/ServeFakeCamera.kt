@@ -24,6 +24,9 @@ class ServeFakeCamera {
             // Second slot in backup mode: identical copies under different handles.
             objs.entries.toList().forEach { (h, o) -> objs[h or 0x40000000] = o }
         }
+        // Many small old shots, to time a full listing against an incremental one.
+        val many = (System.getenv("FAKECAM_MANY") ?: "0").toInt()
+        for (i in 1..many) objs[0x08000000 + i] = FakeCamera.Obj("OLD_%04d.JPG".format(i), rnd.nextBytes(20_000), "20261127T%06d".format(i))
         val restricted = System.getenv("FAKECAM_RESTRICTED") == "1"
         val cam = FakeCamera(java.util.concurrent.ConcurrentHashMap(objs), restricted = restricted, maxCommandConnections = 2, bindPort = 15740,
             dropAfterBytes = (System.getenv("FAKECAM_DROP") ?: "-1").toLong())
@@ -33,7 +36,20 @@ class ServeFakeCamera {
         var added = 0
         while (System.currentTimeMillis() < end) {
             Thread.sleep(1000)
-            val f = java.io.File(System.getProperty("java.io.tmpdir"), "fakecam-shoot")
+            val tmp = System.getProperty("java.io.tmpdir")
+            java.io.File(tmp, "fakecam-drop").takeIf { it.exists() }?.let {
+                it.delete(); cam.dropConnections(); println("FAKECAM dropped connections")
+            }
+            java.io.File(tmp, "fakecam-swap").takeIf { it.exists() }?.let {
+                // Card swap while disconnected: same handles, different files.
+                it.delete()
+                cam.objects.keys.toList().forEach { h ->
+                    val o = cam.objects.getValue(h)
+                    cam.objects[h] = FakeCamera.Obj("SWP_" + o.name.takeLast(8), o.data.copyOf(o.data.size / 2), "20261129T0%05d".format(h and 0xFFFF))
+                }
+                cam.dropConnections(); println("FAKECAM swapped card and dropped connections")
+            }
+            val f = java.io.File(tmp, "fakecam-shoot")
             if (f.exists()) {
                 f.delete()
                 added++

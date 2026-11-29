@@ -59,6 +59,8 @@ data class AppSettings(
     val staHost: String = "",
     val bleAddress: String = "",
     val bleName: String = "",
+    /** Upload the log to the receiver after connection errors and crashes. */
+    val logAutoUpload: Boolean = true,
 )
 
 private val Context.store: DataStore<Preferences> by preferencesDataStore(name = "settings")
@@ -82,6 +84,7 @@ class SettingsRepo(private val ctx: Context) {
         val staHost = stringPreferencesKey("sta_host")
         val bleAddr = stringPreferencesKey("ble_addr")
         val bleName = stringPreferencesKey("ble_name")
+        val logAuto = booleanPreferencesKey("log_auto")
     }
 
     val flow: Flow<AppSettings> = ctx.store.data.map { parse(it) }
@@ -109,6 +112,7 @@ class SettingsRepo(private val ctx: Context) {
             staHost = p[K.staHost].orEmpty(),
             bleAddress = p[K.bleAddr].orEmpty(),
             bleName = p[K.bleName].orEmpty(),
+            logAutoUpload = p[K.logAuto] ?: d.logAutoUpload,
         )
     }
 
@@ -139,6 +143,7 @@ class SettingsRepo(private val ctx: Context) {
             p[K.staHost] = n.staHost
             p[K.bleAddr] = n.bleAddress
             p[K.bleName] = n.bleName
+            p[K.logAuto] = n.logAutoUpload
         }
     }
 }

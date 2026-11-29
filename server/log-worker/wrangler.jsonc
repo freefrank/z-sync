@@ -1,0 +1,9 @@
+{
+  "name": "zsync-logs",
+  "main": "src/index.js",
+  "compatibility_date": "2025-09-01",
+  "account_id": "a6f98d533d0a0c22b3fdaded5cd8b8b2",
+  "workers_dev": false,
+  "routes": [{ "pattern": "zsync.zkx.ca", "custom_domain": true }],
+  "kv_namespaces": [{ "binding": "LOGS", "id": "9e83df341e2746538b77cdafcc1953a2" }]
+}

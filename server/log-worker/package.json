@@ -1,0 +1,5 @@
+{
+  "name": "zsync-log-worker",
+  "private": true,
+  "scripts": { "deploy": "wrangler deploy" }
+}

@@ -25,6 +25,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.z63.sync.App
 import com.z63.sync.sync.LogBook
+import com.z63.sync.sync.LogUploader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -59,6 +60,18 @@ fun LogScreen(act: MainActivity) {
                 val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
                 export.launch("zsync-log-$stamp.txt")
             }) { Text("导出完整日志") }
+            if (LogUploader.configured) {
+                TextButton(onClick = {
+                    scope.launch {
+                        val r = LogUploader.upload("manual")
+                        Toast.makeText(
+                            act,
+                            r.fold({ "日志已上传" }, { "上传失败：${it.message}" }),
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }) { Text("上传日志") }
+            }
             TextButton(onClick = { LogBook.clearUi() }) { Text("清屏") }
         }
         LazyColumn(Modifier.fillMaxSize().padding(horizontal = 10.dp), state = list) {
