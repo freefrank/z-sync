@@ -70,9 +70,14 @@ class CameraSession private constructor(
         attempt { client.objectHandles(Ptp.ALL_STORAGE, 0, Ptp.ROOT_ALL) }?.let { if (it.isNotEmpty()) return it }
         // Some firmware only answers per storage, or with parent 0.
         val out = LinkedHashSet<Int>()
-        for (sid in attempt { client.storageIds() } ?: IntArray(0)) {
-            attempt { client.objectHandles(sid, 0, Ptp.ROOT_ALL) }?.let { out += it.asList() }
-            if (out.isEmpty()) attempt { client.objectHandles(sid, 0, 0) }?.let { out += it.asList() }
+        // Low 16 bits 0 = slot without a card.
+        for (sid in (attempt { client.storageIds() } ?: IntArray(0)).filter { it and 0xFFFF != 0 }) {
+            val root = attempt { client.objectHandles(sid, 0, Ptp.ROOT_ALL) }
+            if (root != null && root.isNotEmpty()) { out += root.asList(); continue }
+            val all = attempt { client.objectHandles(sid, 0, 0) }
+            if (all != null) { out += all.asList(); continue }
+            // One card refused both forms: a list of the other card alone would look complete.
+            if (root == null) throw refused!!
         }
         if (out.isEmpty() && !appModeTried && allowAppMode) {
             appModeTried = true
@@ -104,7 +109,8 @@ class CameraSession private constructor(
             when (val r = infoOf(h)) {
                 is Lookup.Found -> if (r.info.isFolder) { folders += r.info; folderCount++ } else files += r.info
                 Lookup.Gone -> seen -= h // deleted between listing and reading
-                Lookup.Unknown -> complete = false
+                Lookup.Unknown -> complete = false // busy: ask again later
+                is Lookup.Failed -> LogBook.w("session", "相机拒绝读取 %08X 的信息（%s），跳过".format(h, Ptp.opName(r.code)))
             }
         }
         for (h in handles) {
@@ -129,11 +135,15 @@ class CameraSession private constructor(
         return Listing(files, seen, folderCount, walk, complete)
     }
 
-    /** Result of reading one ObjectInfo: the object, a handle the camera no longer knows, or no answer. */
+    /**
+     * Result of reading one ObjectInfo: the object, a handle the camera no longer knows, a camera
+     * still busy after several tries (worth asking again), or any other refusal (not worth it).
+     */
     sealed interface Lookup {
         class Found(val info: ObjectInfo) : Lookup
         data object Gone : Lookup
         data object Unknown : Lookup
+        class Failed(val code: Int) : Lookup
     }
 
     suspend fun lookup(handle: Int): Lookup {
@@ -144,7 +154,7 @@ class CameraSession private constructor(
                 when (e.code) {
                     Ptp.RC_DEVICE_BUSY -> delay(350)
                     Ptp.RC_INVALID_OBJECT_HANDLE -> return Lookup.Gone
-                    else -> return Lookup.Unknown
+                    else -> return Lookup.Failed(e.code)
                 }
             }
         }

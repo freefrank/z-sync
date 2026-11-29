@@ -38,7 +38,7 @@ Download the APK from [Releases](../../releases). Android 10 (API 29) or later.
 
 ## Limits
 
-- **Bluetooth is untested against a real camera.** The LSS crypto was checked against the camera side of the same native library, and the Bluetooth Classic session against a simulated camera. The GATT conversation, the RFCOMM framing and who dials whom have not met a Z6III yet. Bluetooth pairing from 0.2.x must be redone (the old handshake was a reimplementation with the nonce words in the wrong order).
+- **Bluetooth is untested against a real camera.** For 0.3.0 the LSS crypto was checked against the camera side of the same native library, and the Bluetooth Classic session against a simulated camera; that harness is gone, and the 0.3.1 changes were only built and unit-tested. The GATT conversation, the RFCOMM framing and who dials whom have not met a Z6III yet. Bluetooth pairing from 0.2.x must be redone (the old handshake was a reimplementation with the nonce words in the wrong order).
 - **`libLsSec-jni.so` is Nikon's library**, copied from SnapBridge 2.13.3 for private use. It does the challenge, the session key and the decryption of the Wi-Fi credentials.
 - **The Wi-Fi link ends when the camera is switched off.** Z Sync waits and reconnects a few seconds after the camera is switched on again; with Bluetooth receive on, pictures still pending at power-off come over Bluetooth.
 - Hotspot mode uses the same client identity SnapBridge presents (`00112233-4455-6677-8899-AABBCCDDEEFF`, "Android Device"). Router mode uses a per-install identity that the camera pairs with. Clearing app data means pairing again.

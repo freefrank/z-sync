@@ -148,33 +148,36 @@ class BtTransfer(
         val saved = ble.saved() ?: return@withLock 0
         msg("正在通过蓝牙连接相机…")
         val ad = ble.wakeIfNeeded(adv)
-        ble.open(ad.device).use { link ->
-            link.serviceRequests()
-            link.clearRequest(8)
-            runCatching { link.read(NikonBle.POWER_CONTROL) }
-            val cfg = link.connectionConfig()
-            // Read the feature bits live: a failed read at pairing would fix the wrong RFCOMM role.
-            val features = runCatching { NikonBle.le32(link.read(NikonBle.FEATURE)) }.getOrDefault(saved.features)
-            val coop = features and (1 shl 13) != 0
-            LogBook.i("bt", "SPP 最大包 ${cfg.sppMax}，功能 0x%08X，相机连入模式 $coop".format(features))
-            val dev = ble.classicDevice() ?: throw IOException("相机未与手机经典蓝牙绑定，请重新蓝牙配对")
-            val socket = if (coop) {
-                // The camera dials in after the establishment write; listen before writing.
-                withContext(Dispatchers.IO) {
+        val dev = ble.classicDevice() ?: throw IOException("相机未与手机经典蓝牙绑定，请重新蓝牙配对")
+        var listener: BluetoothServerSocket? = null
+        try {
+            // BLE part. SnapBridge disconnects BLE after the establishment write for bodies outside
+            // its built-in model list (the Z6III appears to be one), then opens RFCOMM.
+            val (sec, coop) = ble.open(ad.device).use { link ->
+                runCatching { link.write(NikonBle.CLIENT_DEVICE_NAME, NikonBle.padded("Android_${ble.clientName}", 32)) }
+                link.serviceRequests()
+                link.clearRequest(8)
+                runCatching { link.read(NikonBle.POWER_CONTROL) }
+                val cfg = link.connectionConfig()
+                // Read the feature bits live: a failed read at pairing would fix the wrong RFCOMM role.
+                val features = runCatching { NikonBle.le32(link.read(NikonBle.FEATURE)) }.getOrDefault(saved.features)
+                val coop = features and (1 shl 13) != 0
+                LogBook.i("bt", "SPP 最大包 ${cfg.sppMax}，功能 0x%08X，相机连入模式 $coop".format(features))
+                if (coop) {
+                    // The camera dials in after the establishment write: listen before writing.
                     stopServer()
-                    val ss = adapter!!.listenUsingRfcommWithServiceRecord("SnapBridge", NikonBle.SPP)
-                    try {
-                        link.establish(0x02)
-                        acceptFrom(ss, dev, saved.name, 30_000)
-                    } finally {
-                        runCatching { ss.close() }
-                    }
+                    listener = withContext(Dispatchers.IO) { adapter!!.listenUsingRfcommWithServiceRecord("SnapBridge", NikonBle.SPP) }
                 }
-            } else {
                 link.establish(0x02)
-                withContext(Dispatchers.IO) { connectTo(dev) }
+                link.sec to coop
             }
-            runSession(socket, link.sec)
+            val socket = withContext(Dispatchers.IO) {
+                listener?.let { acceptFrom(it, dev, saved.name, 30_000) } ?: connectTo(dev)
+            }
+            if (coop) LogBook.i("bt", "相机已通过经典蓝牙连入")
+            return@withLock runSession(socket, sec)
+        } finally {
+            runCatching { listener?.close() }
         }
     }
 
@@ -352,7 +355,7 @@ class BtTransfer(
         val sub = writer.subPath(settings, kind ?: FileKind.JPEG, oi.captureDate)
         // A re-listed picture (or the JPEG of a RAW+JPEG pair) would otherwise land twice.
         val existing = runCatching { writer.findExisting(settings.destination, sub, name) }.getOrNull()
-        if (existing != null && existing.size > 0 && (data != null || existing.size == oi.compressedSize)) {
+        if (existing != null && existing.size == (data?.size?.toLong() ?: oi.compressedSize)) {
             LogBook.i("bt", "目标位置已有 $name，不重复保存")
             if (data == null) history.markDone(key, cam, oi.fileName, oi.compressedSize, oi.captureDate, existing.uri.toString())
             return false

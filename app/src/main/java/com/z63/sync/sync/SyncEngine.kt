@@ -148,11 +148,14 @@ class SyncEngine(
     fun start(watch: Boolean) {
         _state.update { it.copy(watch = it.watch || watch) }
         if (loopJob?.isActive == true) {
+            eager = true
             hints.trySend(Unit)
             return
         }
         _state.update { it.copy(running = true, watch = watch, done = 0, skipped = 0, failed = 0, message = "启动中") }
         cameraSeen = false
+        eager = true
+        bleAwayWait = 60_000L
         loopJob = scope.launch { runLoop() }
     }
 
@@ -183,6 +186,7 @@ class SyncEngine(
 
     fun rescan() {
         forceDiscovery = true
+        eager = true
         hints.trySend(Unit)
     }
 
@@ -229,10 +233,7 @@ class SyncEngine(
                         LogBook.i("engine", err.message ?: "未发现相机")
                     } else {
                         LogBook.w("engine", "连接中断", err)
-                        // A camera that was here and left is the normal power-off case, not a bug.
-                        if (!(watch && cameraSeen) || err is InitFailException) {
-                            LogUploader.auto(if (err is InitFailException) "initfail" else "error")
-                        }
+                        if (err !is LinkLost) LogUploader.auto(if (err is InitFailException) "initfail" else "error")
                     }
                     if (err is InitFailException || err is NoSpace) {
                         status(Phase.ERROR, err.message ?: "相机拒绝连接")
@@ -268,6 +269,11 @@ class SyncEngine(
     }
 
     private var attemptsWithoutProgress = 0
+    /** Next BLE-mode attempt follows a user action: scan at full power. */
+    @Volatile private var eager = true
+    private var bleYields = 0
+    /** BLE-mode wait between attempts while the camera is away; grows to 15 minutes. */
+    private var bleAwayWait = 60_000L
     /** A session was opened since the user started syncing; later losses mean the camera left. */
     @Volatile private var cameraSeen = false
     private var away = false
@@ -281,9 +287,13 @@ class SyncEngine(
         val host = endpoint?.host ?: settings.staHost
         val until = System.currentTimeMillis() + 60_000
         if (settings.mode == LinkMode.BLE) {
-            // The hotspot only comes up when asked over BLE, so polling it is pointless: wait,
-            // then the next attempt looks for the camera's advert with a low-power scan.
-            withTimeoutOrNull(60_000) { hints.receive() }
+            // The hotspot only comes up when asked over BLE, so polling it is pointless. Each
+            // attempt may wake the camera, so the wait grows; a user action cuts it short.
+            if (withTimeoutOrNull(bleAwayWait) { hints.receive() } != null) {
+                bleAwayWait = 60_000L
+            } else {
+                bleAwayWait = minOf(bleAwayWait * 2, 15 * 60_000L)
+            }
             return
         }
         while (System.currentTimeMillis() < until) {
@@ -315,12 +325,19 @@ class SyncEngine(
             // (encrypted with the LSS session key); originals then go over that hotspot.
             link.findWifiOrNull()?.let { return it }
             if (ble.saved() == null) throw java.io.IOException("请先在设置里完成蓝牙配对")
-            // Low-power scan: in resident mode this repeats while the camera is away.
-            val ad = ble.findSaved(20_000, lowPower = true) ?: throw NotFound("蓝牙未发现相机（相机关机或不在附近）")
-            if (settings.btBackground && (ad.autoTransfer || ad.btcCoopWait)) {
-                // Switched off with pictures pending: Bluetooth receive handles it, Wi-Fi stays off.
-                throw NotFound("相机已关机，照片经蓝牙接收")
+            // Right after the user starts or retries, look hard; unattended retries scan at low power.
+            val lowPower = !eager
+            eager = false
+            val ad = ble.findSaved(20_000, lowPower) ?: throw NotFound("蓝牙未发现相机（相机关机或不在附近）")
+            LogBook.i("engine", "相机广播标志 0x%02X".format(ad.flags))
+            if (settings.btBackground && (ad.autoTransfer || ad.btcCoopWait) && bleYields < 3) {
+                // Probably switched off with pictures pending: Bluetooth receive handles that. The
+                // flag's meaning is unconfirmed (skipped items may keep it set), so after a few
+                // rounds Wi-Fi is asked for anyway.
+                bleYields++
+                throw NotFound("相机可能已关机，照片经蓝牙接收")
             }
+            bleYields = 0
             status(Phase.CONNECTING, "正在通过蓝牙请求相机开启 Wi-Fi…")
             val wifi = ble.openWifi(ad)
             status(Phase.CONNECTING, "相机 Wi-Fi 已开启，正在连接 ${wifi.ssid}…")
@@ -353,6 +370,7 @@ class SyncEngine(
         s.allowAppMode = settings.mode == LinkMode.STA
         session = s
         cameraSeen = true
+        refusedScans = 0; bleYields = 0; bleAwayWait = 60_000L
         infoCache.clear(); sizeCache.clear(); cacheLoadedFor = null; listedOnce = false
         LogBook.i("engine", "已连接 ${s.info.manufacturer} ${s.info.model} 固件 ${s.info.deviceVersion}，支持 ${s.info.operations.size} 个命令")
         LogBook.d("engine", "ops: " + s.info.operations.sorted().joinToString { "%04X".format(it) })
@@ -368,7 +386,7 @@ class SyncEngine(
         val helpers = launch { helperLoop(s) }
         val watcher = launch {
             val t = lost.await()
-            throw java.io.IOException("相机连接已断开" + (t?.message?.let { "：$it" } ?: ""))
+            throw LinkLost("相机连接已断开" + (t?.message?.let { "：$it" } ?: ""))
         }
         try {
             workLoop(s)
@@ -402,6 +420,9 @@ class SyncEngine(
 
     /** No camera to connect to (off, away, other network): expected, so no log upload. */
     private class NotFound(msg: String) : java.io.IOException(msg)
+
+    /** The camera dropped the link (usually switched off); expected, so no log upload. */
+    private class LinkLost(msg: String) : java.io.IOException(msg)
 
     private fun onCameraEvent(e: PtpIpClient.Event) {
         logEvent("事件通道", e.code, e.params.toList())
@@ -638,15 +659,16 @@ class SyncEngine(
                 }
                 CameraSession.Lookup.Gone -> Unit // deleted on the camera; pruned after listing
                 CameraSession.Lookup.Unknown -> unknown++
+                is CameraSession.Lookup.Failed -> Unit // cannot confirm; with no match the copy is dropped
             }
         }
-        if (confirmed == 0 && unknown > 0) {
+        if (confirmed == 0 && unknown > 0 && unknown == checked) {
             // A busy camera proves nothing: keep the stored copy and check again on the next scan.
             cacheLoadedFor = null
             throw com.z63.sync.ptp.PtpException(Ptp.RC_DEVICE_BUSY, "相机忙，暂时无法核对已保存的文件信息")
         }
         if (confirmed == 0) {
-            LogBook.i("engine", "抽查的 $checked 个已保存文件都已不在相机上，重新读取全部文件信息")
+            LogBook.i("engine", "抽查的 $checked 个已保存文件都无法确认，重新读取全部文件信息")
             history.clearObjects(cam)
             return
         }
@@ -770,6 +792,7 @@ class SyncEngine(
                 throw StaleHandle()
             }
             CameraSession.Lookup.Unknown -> throw CameraBusy()
+            is CameraSession.Lookup.Failed -> throw java.io.IOException("相机拒绝读取文件信息（${Ptp.opName(r.code)}）")
         }
         val free = writer.freeBytes(dest)
         if (free >= 0 && free < job.size - (partials[job.key]?.written ?: 0) + RESERVE_BYTES) throw NoSpace()
