@@ -38,6 +38,7 @@ Download the APK from [Releases](../../releases). Android 10 (API 29) or later.
 ## Limits
 
 - **No image transfer over Bluetooth.** SnapBridge sends its 2 MP "Bluetooth" images over Bluetooth Classic RFCOMM carrying PTP. Setting up that link, and the Wi-Fi credentials SnapBridge gets over BLE, are encrypted with a session key computed in Nikon's native library (`libLsSec`). That part is not reimplemented, so Bluetooth mode needs the camera's Wi-Fi to be on.
+- **The Wi-Fi link ends when the camera is switched off**, whatever "Upload while off" is set to. In SnapBridge that option works over Bluetooth: the camera wakes the phone over BLE and sends pictures over Bluetooth Classic, which needs the same `libLsSec` key. Z Sync waits instead, and reconnects a few seconds after the camera is switched on again.
 - Hotspot mode uses the same client identity SnapBridge presents (`00112233-4455-6677-8899-AABBCCDDEEFF`, "Android Device"). Router mode uses a per-install identity that the camera pairs with. Clearing app data means pairing again.
 - Store HIF in the gallery and the extension becomes `.HEIC` (same format), because Android's media store only keeps extensions it knows. Files the gallery cannot hold (such as N-RAW `.NEV`) go to `Download/<folder>`. To keep everything together with original names, pick a custom folder.
 

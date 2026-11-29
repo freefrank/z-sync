@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1] - 2026-11-29
+
+### Changed
+- Switching the camera off is no longer reported as a connection error. The app shows "相机已关机或离开网络，开机后自动继续", checks every 3 seconds whether the camera is back (its PTP/IP port in router mode, its hotspot in hotspot mode), and reconnects within seconds of power-on; an unfinished file resumes.
+- A periodic check the camera refuses no longer ends the session.
+- Every camera event is written to the log, to find out what a body sends before it powers down.
+
 ## [0.2.0] - 2026-11-29
 
 ### Changed

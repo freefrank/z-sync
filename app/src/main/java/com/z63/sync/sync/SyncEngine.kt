@@ -105,6 +105,7 @@ class SyncEngine(
     /** Camera whose stored metadata was loaded in this session; null until the first scan. */
     @Volatile private var cacheLoadedFor: String? = null
     private var listedOnce = false
+    private var refusedScans = 0
     /** Partially written files keyed by history key, so a dropped link resumes mid-file. */
     private val partials = ConcurrentHashMap<String, OutputTarget>()
     private val manual = ConcurrentHashMap.newKeySet<String>()
@@ -151,6 +152,7 @@ class SyncEngine(
             return
         }
         _state.update { it.copy(running = true, watch = watch, done = 0, skipped = 0, failed = 0, message = "启动中") }
+        cameraSeen = false
         loopJob = scope.launch { runLoop() }
     }
 
@@ -223,6 +225,14 @@ class SyncEngine(
                     if (err is InitFailException || err is NoSpace) {
                         status(Phase.ERROR, err.message ?: "相机拒绝连接")
                         backoff = if (err is NoSpace) 300_000L else 30_000L
+                    } else if (watch && cameraSeen) {
+                        // The camera was here and went away. Switching it off always ends Wi-Fi
+                        // (Nikon's "upload while off" runs over Bluetooth), so this is the normal case.
+                        away = true
+                        status(
+                            Phase.RETRY_WAIT,
+                            "相机已关机或离开网络，开机后自动继续" + if (partials.isNotEmpty()) "（未传完的文件会续传）" else "",
+                        )
                     } else {
                         status(Phase.RETRY_WAIT, "连接中断：${err.message ?: err.javaClass.simpleName}，${backoff / 1000} 秒后重连")
                     }
@@ -231,8 +241,9 @@ class SyncEngine(
                         break
                     }
                 }
-                // Wait for backoff, or a manual retry.
-                withTimeoutOrNull(backoff) { hints.receive() }
+                // Wait for backoff, a manual retry, or the camera coming back.
+                if (away) waitForCamera(settings) else withTimeoutOrNull(backoff) { hints.receive() }
+                away = false
                 backoff = if (backoff >= 30_000L) backoff else min(backoff * 2, 30_000L)
                 forceDiscovery = false
             }
@@ -244,6 +255,32 @@ class SyncEngine(
     }
 
     private var attemptsWithoutProgress = 0
+    /** A session was opened since the user started syncing; later losses mean the camera left. */
+    @Volatile private var cameraSeen = false
+    private var away = false
+
+    /**
+     * While the camera is off, poll cheaply every 3 s for its return (PTP/IP port on the saved
+     * address in STA, camera hotspot in AP/BLE) and fall through to a full attempt every minute,
+     * which also covers a changed address.
+     */
+    private suspend fun waitForCamera(settings: AppSettings) {
+        val host = endpoint?.host ?: settings.staHost
+        val until = System.currentTimeMillis() + 60_000
+        while (System.currentTimeMillis() < until) {
+            if (withTimeoutOrNull(3000) { hints.receive() } != null) return
+            val back = runCatching {
+                when (settings.mode) {
+                    LinkMode.STA -> link.reachable(host)
+                    else -> link.cameraHotspotUp()
+                }
+            }.getOrDefault(false)
+            if (back) {
+                LogBook.i("engine", "相机已重新出现，正在连接")
+                return
+            }
+        }
+    }
 
     /** Hotspot mode uses SnapBridge's fixed smart-device identity; STA uses our paired one. */
     private fun idFor(mode: LinkMode): Pair<ByteArray, String> = when (mode) {
@@ -289,6 +326,7 @@ class SyncEngine(
         )
         s.allowAppMode = settings.mode == LinkMode.STA
         session = s
+        cameraSeen = true
         infoCache.clear(); sizeCache.clear(); cacheLoadedFor = null; listedOnce = false
         LogBook.i("engine", "已连接 ${s.info.manufacturer} ${s.info.model} 固件 ${s.info.deviceVersion}，支持 ${s.info.operations.size} 个命令")
         LogBook.d("engine", "ops: " + s.info.operations.sorted().joinToString { "%04X".format(it) })
@@ -337,13 +375,22 @@ class SyncEngine(
     private class ReconnectSignal : java.io.IOException("重新连接")
 
     private fun onCameraEvent(e: PtpIpClient.Event) {
+        logEvent("事件通道", e.code, e.params.toList())
         when (e.code) {
             Ptp.EC_OBJECT_ADDED, Ptp.EC_NIKON_OBJECT_ADDED_IN_SDRAM, Ptp.EC_STORE_ADDED, Ptp.EC_STORE_REMOVED,
             Ptp.EC_STORAGE_INFO_CHANGED, Ptp.EC_CAPTURE_COMPLETE, Ptp.EC_OBJECT_REMOVED -> {
-                LogBook.d("engine", "事件 ${Ptp.opName(e.code)} ${e.params.joinToString { "%08X".format(it) }}")
                 onChangeEvent(e.code, e.params.firstOrNull())
             }
         }
+    }
+
+    /**
+     * Every camera event goes to the log (property changes only at debug level): field logs are
+     * how unknown behaviour, such as what the camera sends when it is switched off, gets found.
+     */
+    private fun logEvent(via: String, code: Int, params: List<Int>) {
+        val text = "$via 事件 ${Ptp.opName(code)} ${params.joinToString(" ") { "%08X".format(it) }}"
+        if (code == 0x4006) LogBook.d("event", text) else LogBook.i("event", text)
     }
 
     /** Card swaps and formats reuse handles, so any store-level change drops cached metadata. */
@@ -374,6 +421,7 @@ class SyncEngine(
             delay(1000)
             if (s.pollEvents) {
                 val evs = runCatching { s.pollNikonEvents() }.getOrDefault(emptyList())
+                evs.forEach { logEvent("轮询", it.first, listOf(it.second)) }
                 evs.filter { it.first in CHANGE_EVENTS }.distinct().forEach { onChangeEvent(it.first, it.second) }
             }
             val idle = _state.value.phase == Phase.WATCHING
@@ -392,8 +440,25 @@ class SyncEngine(
             val settings = settingsRepo.current()
             // Later rescans are a cheap diff; keep showing "waiting" unless new files turn up.
             if (first) status(Phase.SCANNING, "正在读取相机文件列表…")
+            if (first) {
+                scan(s, settings)
+            } else {
+                // A later diff the camera refuses (for example while it powers down) is not a lost
+                // link: keep the session and try again. A dead socket still ends the session.
+                val r = runCatching { scan(s, settings) }
+                val err = r.exceptionOrNull()
+                if (err != null) {
+                    if (err is CancellationException || s.client.isClosed || err !is com.z63.sync.ptp.PtpException) throw err
+                    refusedScans++
+                    LogBook.w("engine", "相机拒绝读取文件列表（第 $refusedScans 次）：${err.message}")
+                    if (refusedScans >= 20) throw java.io.IOException("相机持续拒绝读取文件列表", err)
+                    status(Phase.WATCHING, "相机暂不响应，保持连接…")
+                    hints.receive()
+                    continue
+                }
+                refusedScans = 0
+            }
             first = false
-            scan(s, settings)
             if (queueSize() > 0) transferAll(s, settings)
             if (!_state.value.watch) return
             status(Phase.WATCHING, "已同步，等待新照片…")

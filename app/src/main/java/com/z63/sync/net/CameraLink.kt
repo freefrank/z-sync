@@ -110,6 +110,13 @@ class CameraLink(private val ctx: Context) {
         cont.invokeOnCancellation { }
     }
 
+    /** Cheap check used while waiting for a switched-off camera: is its PTP/IP port open again? */
+    suspend fun reachable(host: String): Boolean =
+        host.isNotBlank() && probe(host, currentWifi()?.socketFactory ?: SocketFactory.getDefault(), 1500)
+
+    /** True when the phone is on a Wi-Fi network whose gateway answers PTP/IP (camera hotspot). */
+    suspend fun cameraHotspotUp(): Boolean = findWifiWithCamera() != null
+
     private suspend fun findWifiWithCamera(): CameraEndpoint? = withContext(Dispatchers.IO) {
         @Suppress("DEPRECATION")
         for (n in cm.allNetworks) {

@@ -36,7 +36,7 @@ class ServeFakeCamera {
             objs[0x00001001] = FakeCamera.Obj("100NIKON", ByteArray(0), "20260101T000000", 0x3001, 0x00001000)
         }
         val restricted = System.getenv("FAKECAM_RESTRICTED") == "1"
-        val cam = FakeCamera(java.util.concurrent.ConcurrentHashMap(objs), restricted = restricted, maxCommandConnections = 2, bindPort = 15740,
+        var cam = FakeCamera(java.util.concurrent.ConcurrentHashMap(objs), restricted = restricted, maxCommandConnections = 2, bindPort = 15740,
             dropAfterBytes = (System.getenv("FAKECAM_DROP") ?: "-1").toLong())
         println("FAKECAM listening on 15740 restricted=$restricted")
         val minutes = (System.getenv("FAKECAM_MINUTES") ?: "20").toLong()
@@ -45,6 +45,13 @@ class ServeFakeCamera {
         while (System.currentTimeMillis() < end) {
             Thread.sleep(1000)
             val tmp = System.getProperty("java.io.tmpdir")
+            java.io.File(tmp, "fakecam-off").takeIf { it.exists() }?.let {
+                // Power off: the port goes away entirely for 20 s, then the camera comes back.
+                it.delete(); val keep = cam.objects; cam.close(); println("FAKECAM powered off")
+                Thread.sleep(20_000)
+                cam = FakeCamera(keep, maxCommandConnections = 2, bindPort = 15740)
+                println("FAKECAM powered on")
+            }
             java.io.File(tmp, "fakecam-busy").takeIf { it.exists() }?.let {
                 it.delete(); cam.busyInfoCount = 40; println("FAKECAM busy for 40 GetObjectInfo")
             }
