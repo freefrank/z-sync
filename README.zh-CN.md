@@ -63,8 +63,6 @@ curl -H "Authorization: Bearer $READ_TOKEN" https://zsync.zkx.ca/logs/<key>
 
 Release 签名从环境变量 `ZSYNC_KEYSTORE`、`ZSYNC_KEYSTORE_PASSWORD`、`ZSYNC_KEY_ALIAS`、`ZSYNC_KEY_PASSWORD` 读取，或读 `~/.android/zsync-release.properties`。都没有时用 debug 签名。CI（`.github/workflows/build.yml`）每次推送都会构建，推送 `v*` 标签时发布 GitHub Release。
 
-`ServeFakeCamera` 是默认跳过的 JVM 测试，会在 15740 端口提供一台模拟相机，用于手动端到端测试：`FAKECAM_SERVE=1 ./gradlew testDebugUnitTest --tests '*ServeFakeCamera*' --rerun`。
-
 ## 协议来源
 
 - PTP/IP 帧格式：CIPA DC-005；[libgphoto2](https://github.com/gphoto/libgphoto2) `camlibs/ptp2`；[airnef](https://github.com/horshack-dpreview/airnef)

@@ -85,8 +85,15 @@ class BtcClient(private val input: InputStream, private val output: OutputStream
         }
     }
 
+    /**
+     * Next packet. A timeout closes the link: late packets of the abandoned transaction would
+     * otherwise be read as the answer to the next one.
+     */
     private fun next(timeoutMs: Long): Packet {
-        val x = incoming.poll(timeoutMs, TimeUnit.MILLISECONDS) ?: throw IOException("蓝牙等待超时")
+        val x = incoming.poll(timeoutMs, TimeUnit.MILLISECONDS) ?: run {
+            close()
+            throw IOException("蓝牙等待超时")
+        }
         if (x is Throwable) throw IOException("蓝牙连接断开", x)
         return x as Packet
     }
@@ -154,10 +161,10 @@ class BtcClient(private val input: InputStream, private val output: OutputStream
             if (p.id != 0xA5A5) continue
             if (inData && !(p.b == 2 && p.c == 1)) {
                 // Raw continuation of the data phase.
+                if (p.c == 3) { close(); throw IOException("相机取消了传输") }
                 deliver(p.body, 0, p.body.size, sink) { collected!!.write(p.body) }
                 received += p.body.size
                 if (p.c == 1) inData = false
-                if (p.c == 3) throw IOException("相机取消了传输")
                 continue
             }
             if (p.body.size < 12) continue

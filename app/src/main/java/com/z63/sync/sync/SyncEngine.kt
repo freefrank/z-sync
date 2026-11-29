@@ -225,18 +225,26 @@ class SyncEngine(
                 } else if (err is ReconnectSignal) {
                     backoff = 1000L
                 } else {
-                    LogBook.w("engine", "连接中断", err)
-                    LogUploader.auto(if (err is InitFailException) "initfail" else "error")
+                    if (err is NotFound) {
+                        LogBook.i("engine", err.message ?: "未发现相机")
+                    } else {
+                        LogBook.w("engine", "连接中断", err)
+                        // A camera that was here and left is the normal power-off case, not a bug.
+                        if (!(watch && cameraSeen) || err is InitFailException) {
+                            LogUploader.auto(if (err is InitFailException) "initfail" else "error")
+                        }
+                    }
                     if (err is InitFailException || err is NoSpace) {
                         status(Phase.ERROR, err.message ?: "相机拒绝连接")
                         backoff = if (err is NoSpace) 300_000L else 30_000L
-                    } else if (watch && cameraSeen) {
+                    } else if (watch && (cameraSeen || (err is NotFound && settings.mode == LinkMode.BLE))) {
                         // The camera was here and went away. Switching it off always ends Wi-Fi
                         // (Nikon's "upload while off" runs over Bluetooth), so this is the normal case.
                         away = true
                         status(
                             Phase.RETRY_WAIT,
-                            "相机已关机或离开网络，开机后自动继续" + if (partials.isNotEmpty()) "（未传完的文件会续传）" else "",
+                            (if (cameraSeen) "相机已关机或离开网络，开机后自动继续" else err.message ?: "等待相机") +
+                                if (partials.isNotEmpty()) "（未传完的文件会续传）" else "",
                         )
                     } else {
                         status(Phase.RETRY_WAIT, "连接中断：${err.message ?: err.javaClass.simpleName}，${backoff / 1000} 秒后重连")
@@ -272,6 +280,12 @@ class SyncEngine(
     private suspend fun waitForCamera(settings: AppSettings) {
         val host = endpoint?.host ?: settings.staHost
         val until = System.currentTimeMillis() + 60_000
+        if (settings.mode == LinkMode.BLE) {
+            // The hotspot only comes up when asked over BLE, so polling it is pointless: wait,
+            // then the next attempt looks for the camera's advert with a low-power scan.
+            withTimeoutOrNull(60_000) { hints.receive() }
+            return
+        }
         while (System.currentTimeMillis() < until) {
             if (withTimeoutOrNull(3000) { hints.receive() } != null) return
             val back = runCatching {
@@ -300,8 +314,15 @@ class SyncEngine(
             // Over BLE the camera turns its Wi-Fi access point on and hands us the credentials
             // (encrypted with the LSS session key); originals then go over that hotspot.
             link.findWifiOrNull()?.let { return it }
+            if (ble.saved() == null) throw java.io.IOException("请先在设置里完成蓝牙配对")
+            // Low-power scan: in resident mode this repeats while the camera is away.
+            val ad = ble.findSaved(20_000, lowPower = true) ?: throw NotFound("蓝牙未发现相机（相机关机或不在附近）")
+            if (settings.btBackground && (ad.autoTransfer || ad.btcCoopWait)) {
+                // Switched off with pictures pending: Bluetooth receive handles it, Wi-Fi stays off.
+                throw NotFound("相机已关机，照片经蓝牙接收")
+            }
             status(Phase.CONNECTING, "正在通过蓝牙请求相机开启 Wi-Fi…")
-            val wifi = ble.openWifi(30_000)
+            val wifi = ble.openWifi(ad)
             status(Phase.CONNECTING, "相机 Wi-Fi 已开启，正在连接 ${wifi.ssid}…")
             link.acquireAp(wifi.ssid, wifi.passphrase, security = wifi.security)
         }
@@ -313,7 +334,7 @@ class SyncEngine(
             LinkMode.STA -> "正在局域网中查找相机…"
             LinkMode.BLE -> "正在连接相机…"
         })
-        val ep = acquire(settings) ?: throw java.io.IOException(
+        val ep = acquire(settings) ?: throw NotFound(
             when (settings.mode) {
                 LinkMode.STA -> "局域网中未找到相机（确认相机已连上同一路由器，或在设置里填写相机 IP）"
                 else -> "未连上相机 Wi-Fi（确认相机已开启 Wi-Fi 热点，或在设置里填写 SSID）"
@@ -378,6 +399,9 @@ class SyncEngine(
 
     /** Not an error: the camera needs a fresh connection (e.g. right after pairing). */
     private class ReconnectSignal : java.io.IOException("重新连接")
+
+    /** No camera to connect to (off, away, other network): expected, so no log upload. */
+    private class NotFound(msg: String) : java.io.IOException(msg)
 
     private fun onCameraEvent(e: PtpIpClient.Event) {
         logEvent("事件通道", e.code, e.params.toList())
@@ -445,24 +469,19 @@ class SyncEngine(
             val settings = settingsRepo.current()
             // Later rescans are a cheap diff; keep showing "waiting" unless new files turn up.
             if (first) status(Phase.SCANNING, "正在读取相机文件列表…")
-            if (first) {
-                scan(s, settings)
-            } else {
-                // A later diff the camera refuses (for example while it powers down) is not a lost
-                // link: keep the session and try again. A dead socket still ends the session.
-                val r = runCatching { scan(s, settings) }
-                val err = r.exceptionOrNull()
-                if (err != null) {
-                    if (err is CancellationException || s.client.isClosed || err !is com.z63.sync.ptp.PtpException) throw err
-                    refusedScans++
-                    LogBook.w("engine", "相机拒绝读取文件列表（第 $refusedScans 次）：${err.message}")
-                    if (refusedScans >= 20) throw java.io.IOException("相机持续拒绝读取文件列表", err)
-                    status(Phase.WATCHING, "相机暂不响应，保持连接…")
-                    hints.receive()
-                    continue
-                }
-                refusedScans = 0
+            // A scan the camera refuses (busy after a burst, powering down) is not a lost link:
+            // keep the session and try again on the next hint. A dead socket still ends the session.
+            val err = runCatching { scan(s, settings) }.exceptionOrNull()
+            if (err != null) {
+                if (err is CancellationException || s.client.isClosed || err !is com.z63.sync.ptp.PtpException) throw err
+                refusedScans++
+                LogBook.w("engine", "相机拒绝读取文件列表（第 $refusedScans 次）：${err.message}")
+                if (refusedScans >= 20) throw java.io.IOException("相机持续拒绝读取文件列表", err)
+                status(Phase.WATCHING, "相机暂不响应，保持连接…")
+                hints.receive()
+                continue
             }
+            refusedScans = 0
             first = false
             if (queueSize() > 0) transferAll(s, settings)
             if (!_state.value.watch) return
@@ -485,8 +504,11 @@ class SyncEngine(
         val cachedBefore = infoCache.size
         val fresh = ArrayList<Int>()
         val listing = s.expandFolders(handles) { h ->
-            infoCache[h] ?: s.objectInfo(h)?.also {
-                infoCache[h] = it
+            val cached = infoCache[h]
+            if (cached != null) return@expandFolders CameraSession.Lookup.Found(cached)
+            val r = s.lookup(h)
+            if (r is CameraSession.Lookup.Found) {
+                infoCache[h] = r.info
                 fresh += h
                 if (fresh.size == 1 && _state.value.phase == Phase.WATCHING) status(Phase.SCANNING, "发现新文件，正在读取…")
                 if (fresh.size % 50 == 0) status(Phase.SCANNING, "正在读取文件信息… ${fresh.size}")
@@ -495,15 +517,23 @@ class SyncEngine(
                     history.putObjects(cam, fresh.takeLast(100).mapNotNull { k -> infoCache[k]?.let { o -> o to o.compressedSize } })
                 }
             }
+            r
         }
         val files = listing.files
         // Anything cached that this listing (top level plus walked folders) no longer contains.
-        val gone = infoCache.keys.filter { it !in listing.seen }
+        // A partial listing (busy camera, unreadable folder) proves nothing, so nothing is pruned.
+        val gone = if (listing.complete) infoCache.keys.filter { it !in listing.seen } else emptyList()
         if (gone.isNotEmpty()) {
             gone.forEach { infoCache.remove(it); sizeCache.remove(it) }
             history.deleteObjects(cam, gone)
         }
+        if (!listing.complete) LogBook.i("engine", "相机忙，本次文件列表不完整，稍后再比对")
         val since = history.since(cam) ?: run {
+            // The first-connection cut-off must see the whole card, or old photos would count as new.
+            if (!listing.complete) {
+                persist(cam, fresh)
+                throw com.z63.sync.ptp.PtpException(Ptp.RC_DEVICE_BUSY, "相机忙，文件列表不完整")
+            }
             val newest = files.maxOfOrNull { norm(it.captureDate) } ?: "00000000T000000"
             history.setSince(cam, newest)
             LogBook.i("engine", "首次连接此相机：$newest 之前的照片视为旧照片（可在设置中改为同步全部）")
@@ -543,15 +573,14 @@ class SyncEngine(
         }
         list.sortByDescending { norm(it.info.captureDate) }
         _files.value = list
-        if (fresh.isNotEmpty()) {
-            history.putObjects(cam, fresh.mapNotNull { h -> infoCache[h]?.let { it to (sizeCache[h] ?: it.compressedSize) } })
-        }
+        persist(cam, fresh)
         if (fresh.isNotEmpty() || gone.isNotEmpty() || !listedOnce) {
             listedOnce = true
             LogBook.i(
                 "engine",
                 "文件列表：顶层 ${handles.size} 个句柄，" + (if (listing.walked) "遍历 ${listing.folders} 个文件夹，" else "平铺，") +
-                    "${files.size} 个文件；缓存 $cachedBefore，新读取 ${fresh.size}，移除 ${gone.size}，用时 ${System.currentTimeMillis() - t0} ms",
+                    "${files.size} 个文件；缓存 $cachedBefore，新读取 ${fresh.size}，移除 ${gone.size}，用时 ${System.currentTimeMillis() - t0} ms" +
+                    if (listing.complete) "" else "（不完整）",
             )
         }
         // Oldest first, so a long session lands in shooting order.
@@ -567,6 +596,11 @@ class SyncEngine(
     }
 
     private fun norm(d: String) = d.take(15)
+
+    private fun persist(cam: String, fresh: List<Int>) {
+        if (fresh.isEmpty()) return
+        history.putObjects(cam, fresh.mapNotNull { h -> infoCache[h]?.let { it to (sizeCache[h] ?: it.compressedSize) } })
+    }
 
     /**
      * Loads metadata saved in earlier sessions. Handles are only guaranteed stable within one
@@ -585,6 +619,7 @@ class SyncEngine(
         val candidates = (listOf(pool.last(), pool.first()) + pool.shuffled().take(6)).distinct()
         var confirmed = 0
         var checked = 0
+        var unknown = 0
         for (h in candidates) {
             if (confirmed >= 3) break
             checked++
@@ -602,11 +637,16 @@ class SyncEngine(
                     confirmed++
                 }
                 CameraSession.Lookup.Gone -> Unit // deleted on the camera; pruned after listing
-                CameraSession.Lookup.Unknown -> Unit
+                CameraSession.Lookup.Unknown -> unknown++
             }
         }
+        if (confirmed == 0 && unknown > 0) {
+            // A busy camera proves nothing: keep the stored copy and check again on the next scan.
+            cacheLoadedFor = null
+            throw com.z63.sync.ptp.PtpException(Ptp.RC_DEVICE_BUSY, "相机忙，暂时无法核对已保存的文件信息")
+        }
         if (confirmed == 0) {
-            LogBook.i("engine", "无法核对已保存的文件信息（抽查 $checked 个均无结果），重新读取全部文件信息")
+            LogBook.i("engine", "抽查的 $checked 个已保存文件都已不在相机上，重新读取全部文件信息")
             history.clearObjects(cam)
             return
         }

@@ -16,14 +16,7 @@ public final class jniLsSec {
 
     public native int Stage3rd(byte[] camNonce, byte[] ourNonce, byte[] camDeviceId, byte[] out);
 
-    /** Camera side (unused by SnapBridge; Z Sync's debug build uses it to simulate a camera). */
-    public native int Stage2nd(byte[] phoneNonce, byte[] camNonceOut, byte[] macOut);
-
-    public native int Stage4th(byte[] camNonce, byte[] phoneNonce, byte[] mac);
-
     public native int GenerateKey(byte[] a, byte[] b, boolean flag);
-
-    public native int Encipher(byte[] in, byte[] out, char length, boolean flag);
 
     public native int Decipher(byte[] in, byte[] out, char length, boolean flag);
 

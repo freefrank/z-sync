@@ -558,10 +558,9 @@ class NikonBle(private val ctx: Context) {
      * Asks the saved camera to turn its Wi-Fi access point on and returns the credentials
      * (decrypted with the session key). The camera has to be on or in standby nearby.
      */
-    suspend fun openWifi(timeoutMs: Long = 30_000): WifiCredentials = radioLock.withLock {
+    suspend fun openWifi(found: Advert): WifiCredentials = radioLock.withLock {
         saved() ?: throw java.io.IOException("请先在设置里完成蓝牙配对")
-        var ad = findSaved(timeoutMs) ?: throw java.io.IOException("蓝牙未发现相机（相机关机或不在附近）")
-        ad = wakeIfNeeded(ad)
+        val ad = wakeIfNeeded(found)
         open(ad.device).use { link ->
             runCatching { link.write(CLIENT_DEVICE_NAME, padded("Android_$clientName", 32)) }
             val cp = link.serviceRequests()

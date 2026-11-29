@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.1] - 2026-11-29
+
+A review of the whole sync path. These fixes come from reading the code and are checked by the build and the unit tests only, not on a camera.
+
+### Fixed
+- A busy camera could make a file listing look empty or partial. The app then dropped the stored file metadata (the next check read every file again) and, on the first connection, could treat every photo on the card as new. A refused or partial listing now keeps the stored data, prunes nothing, and is retried while the session stays open.
+- Bluetooth receive: a transfer is no longer cut off when the 15-minute scan window ends; failed or empty sessions back off up to 15 minutes instead of waking the camera every 20 seconds; one picture the camera refuses no longer blocks the rest; a busy answer is retried instead of falling back to a slow original; a picture already saved is not saved twice; a timed-out reply closes the link instead of confusing the next request.
+- Bluetooth mode while the camera is away: the camera is looked for with a low-power scan once a minute, and a camera that is off with pictures pending is left to Bluetooth receive instead of being asked to turn Wi-Fi on.
+- "Camera not found" and a camera that was switched off no longer upload a log automatically.
+
+### Removed
+- The debug-build test receiver (`LSS_TEST`, `BTC_TEST`) with its simulated Bluetooth camera, and the manual `ServeFakeCamera` harness. The PTP/IP unit tests stay; CI runs them.
+
 ## [0.3.0] - 2026-11-29
 
 Bluetooth is new and has not been tested against a real camera yet; please upload the log after trying it.

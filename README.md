@@ -63,8 +63,6 @@ Deploy with `npx wrangler deploy` in `server/log-worker`, then set the secrets `
 
 Release signing reads `ZSYNC_KEYSTORE`, `ZSYNC_KEYSTORE_PASSWORD`, `ZSYNC_KEY_ALIAS` and `ZSYNC_KEY_PASSWORD` from the environment, or `~/.android/zsync-release.properties`. Without them the release build is debug-signed. CI (`.github/workflows/build.yml`) builds on every push and publishes a GitHub release for `v*` tags.
 
-`ServeFakeCamera` (a JVM test, skipped by default) serves a fake camera on port 15740 for manual end-to-end runs: `FAKECAM_SERVE=1 ./gradlew testDebugUnitTest --tests '*ServeFakeCamera*' --rerun`.
-
 ## Protocol sources
 
 - PTP/IP framing: CIPA DC-005; [libgphoto2](https://github.com/gphoto/libgphoto2) `camlibs/ptp2`; [airnef](https://github.com/horshack-dpreview/airnef)

@@ -26,11 +26,10 @@ class FakeCamera(
     /** Close the command socket after sending this many object bytes in total (once). */
     var dropAfterBytes: Long = -1,
     var maxCommandConnections: Int = 1,
-    bindPort: Int = 0,
 ) : AutoCloseable {
     class Obj(val name: String, val data: ByteArray, val captured: String = "20261128T101500", val format: Int = 0x3000, val parent: Int = 0)
 
-    private val server = ServerSocket(bindPort)
+    private val server = ServerSocket(0)
     val port get() = server.localPort
     private val sockets = CopyOnWriteArrayList<Socket>()
     val opLog = CopyOnWriteArrayList<Int>()
@@ -217,12 +216,6 @@ class FakeCamera(
         out.write(PtpWriter().u32(8 + payload.size).u32(type).toByteArray())
         out.write(payload)
         if (flush) out.flush()
-    }
-
-    /** Simulates Wi-Fi loss: drops every open connection but keeps listening. */
-    fun dropConnections() {
-        sockets.forEach { runCatching { it.close() } }
-        sockets.clear()
     }
 
     override fun close() {

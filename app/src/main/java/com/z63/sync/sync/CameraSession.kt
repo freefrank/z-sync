@@ -57,59 +57,76 @@ class CameraSession private constructor(
 
     // ------------------------------------------------------------------ listing
 
-    /** All object handles on all cards, with the fallbacks different firmware needs. */
+    /**
+     * All object handles on all cards, with the fallbacks different firmware needs. Empty only when
+     * the camera answered that it has nothing; a refusal throws [PtpException], so callers never
+     * mistake a busy camera for an empty card.
+     */
     suspend fun listHandles(): IntArray {
-        val first = retryBusy { runCatching { client.objectHandles(Ptp.ALL_STORAGE, 0, Ptp.ROOT_ALL) } }
-        first.getOrNull()?.let { if (it.isNotEmpty()) return it }
+        var refused: PtpException? = null
+        suspend fun attempt(block: () -> IntArray): IntArray? =
+            try { retryBusy { block() } } catch (e: PtpException) { refused = e; null }
+
+        attempt { client.objectHandles(Ptp.ALL_STORAGE, 0, Ptp.ROOT_ALL) }?.let { if (it.isNotEmpty()) return it }
         // Some firmware only answers per storage, or with parent 0.
         val out = LinkedHashSet<Int>()
-        val storages = runCatching { client.storageIds() }.getOrDefault(IntArray(0))
-        for (sid in storages) {
-            runCatching { retryBusy { client.objectHandles(sid, 0, Ptp.ROOT_ALL) } }.getOrNull()?.let { out += it.asList() }
-            if (out.isEmpty()) {
-                runCatching { retryBusy { client.objectHandles(sid, 0, 0) } }.getOrNull()?.let { out += it.asList() }
-            }
+        for (sid in attempt { client.storageIds() } ?: IntArray(0)) {
+            attempt { client.objectHandles(sid, 0, Ptp.ROOT_ALL) }?.let { out += it.asList() }
+            if (out.isEmpty()) attempt { client.objectHandles(sid, 0, 0) }?.let { out += it.asList() }
         }
         if (out.isEmpty() && !appModeTried && allowAppMode) {
             appModeTried = true
             if (enterApplicationMode()) return listHandles()
         }
-        first.exceptionOrNull()?.let { if (out.isEmpty() && it !is PtpException) throw it }
+        if (out.isEmpty()) refused?.let { throw it }
         return out.toIntArray()
     }
 
-    /** Files found by [expandFolders], plus every handle that was listed (files and folders). */
-    class Listing(val files: List<ObjectInfo>, val seen: Set<Int>, val folders: Int, val walked: Boolean)
+    /**
+     * Files found by [expandFolders], plus every handle that was listed (files and folders).
+     * [complete] is false when a folder could not be listed or an object did not answer: then
+     * [seen] is not the whole card and must not be used to prune anything.
+     */
+    class Listing(val files: List<ObjectInfo>, val seen: Set<Int>, val folders: Int, val walked: Boolean, val complete: Boolean)
 
     /**
      * Walks folders when the top-level listing only returned folders (Nikon lists the card root:
      * DCIM, then 100NIKON...). [infoOf] lets the caller serve ObjectInfo from its cache; folder
      * contents are always listed again, which is one cheap call per folder.
      */
-    suspend fun expandFolders(handles: IntArray, infoOf: suspend (Int) -> ObjectInfo?): Listing {
+    suspend fun expandFolders(handles: IntArray, infoOf: suspend (Int) -> Lookup): Listing {
         val files = ArrayList<ObjectInfo>()
         val folders = ArrayDeque<ObjectInfo>()
         val seen = LinkedHashSet<Int>()
         var folderCount = 0
+        var complete = true
+        suspend fun add(h: Int) {
+            when (val r = infoOf(h)) {
+                is Lookup.Found -> if (r.info.isFolder) { folders += r.info; folderCount++ } else files += r.info
+                Lookup.Gone -> seen -= h // deleted between listing and reading
+                Lookup.Unknown -> complete = false
+            }
+        }
         for (h in handles) {
             seen += h
-            val oi = infoOf(h) ?: continue
-            if (oi.isFolder) { folders += oi; folderCount++ } else files += oi
+            add(h)
         }
         // Only walk if the top-level listing gave us nothing but folders.
         val walk = files.isEmpty() && folders.isNotEmpty()
         if (walk) {
             while (folders.isNotEmpty()) {
                 val f = folders.removeFirst()
-                val kids = runCatching { retryBusy { client.objectHandles(f.storageId, 0, f.handle) } }.getOrNull() ?: continue
-                for (k in kids) {
-                    if (!seen.add(k)) continue
-                    val oi = infoOf(k) ?: continue
-                    if (oi.isFolder) { folders += oi; folderCount++ } else files += oi
+                val kids = try {
+                    retryBusy { client.objectHandles(f.storageId, 0, f.handle) }
+                } catch (e: PtpException) {
+                    LogBook.w("session", "无法列出文件夹 ${f.fileName}：${e.message}")
+                    complete = false
+                    continue
                 }
+                for (k in kids) if (seen.add(k)) add(k)
             }
         }
-        return Listing(files, seen, folderCount, walk)
+        return Listing(files, seen, folderCount, walk, complete)
     }
 
     /** Result of reading one ObjectInfo: the object, a handle the camera no longer knows, or no answer. */
