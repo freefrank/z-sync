@@ -139,7 +139,7 @@ CI (`.github/workflows/build.yml`) runs the unit tests and builds the APK on pus
 
 - uses the tag as the version name, and the GitHub run number as the version code;
 - creates a GitHub release with the APK only, using the matching entry in `CHANGELOG.md` as the release notes;
-- publishes the APK to the update service (see above).
+- publishes the APK to the update service (see above). If Cloudflare refuses the runner (HTTP 403), publish from your machine with `scripts/publish-update.sh vX.Y.Z` (needs `gh` and `publishToken` in `~/.android/zsync-release.properties`).
 
 ## Protocol sources
 

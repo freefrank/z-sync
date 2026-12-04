@@ -139,7 +139,7 @@ CI（`.github/workflows/build.yml`）在推送到 `main`、提交 pull request �
 
 - 用标签作为版本名，用 GitHub 运行编号作为版本号；
 - 创建 GitHub Release，只附 APK，发布说明取自 `CHANGELOG.md` 中对应的条目；
-- 把 APK 发布到更新服务（见上文）。
+- 把 APK 发布到更新服务（见上文）。如果 Cloudflare 拒绝 GitHub 的运行器（HTTP 403），在本机运行 `scripts/publish-update.sh vX.Y.Z` 发布（需要 `gh`，以及 `~/.android/zsync-release.properties` 里的 `publishToken`）。
 
 ## 协议来源
 
