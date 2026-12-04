@@ -58,8 +58,12 @@ jobs:
           mkdir -p out
           cp app/build/outputs/apk/release/app-release.apk "out/ZSync-${{ steps.ver.outputs.name }}.apk"
 
+      # Tagged builds go to the release instead; artifacts are only a convenience.
       - uses: actions/upload-artifact@v4
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        continue-on-error: true
         with:
+          retention-days: 7
           name: ZSync-${{ steps.ver.outputs.name }}
           path: out/*
 
