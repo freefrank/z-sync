@@ -112,7 +112,7 @@ object LogUploader {
         val head = buildString {
             append("Z Sync ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) reason=$reason\n")
             append("client \"${app.identityName}\"; ${Build.MANUFACTURER} ${Build.MODEL}; Android ${Build.VERSION.RELEASE} SDK ${Build.VERSION.SDK_INT}\n")
-            append("settings: mode=${s.mode} kinds=${s.kinds} scope=${s.scope} dest=${s.destination} threads=${s.threads} ")
+            append("settings: mode=${s.mode} picks=${s.picks} scope=${s.scope} dest=${s.destination} threads=${s.threads} ")
             append("byDate=${s.separateByDate} byKind=${s.separateByKind} staHost=${s.staHost} apSsid=${s.apSsid} wake=${s.keepAliveWakeLock}\n")
             append("state: phase=${st.phase} camera=${st.camera} via=${st.via} done=${st.done} queued=${st.queued} failed=${st.failed} msg=${st.message}\n")
             append("history: ${app.history.count()} files\n\n")

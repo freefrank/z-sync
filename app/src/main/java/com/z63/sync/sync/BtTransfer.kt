@@ -14,6 +14,7 @@ import com.z63.sync.data.BtImageSize
 import com.z63.sync.data.DestinationWriter
 import com.z63.sync.data.FileKind
 import com.z63.sync.data.HistoryDb
+import com.z63.sync.data.Pick
 import com.z63.sync.data.SettingsRepo
 import com.z63.sync.ptp.BtcClient
 import com.z63.sync.ptp.DeviceInfo
@@ -330,7 +331,10 @@ class BtTransfer(
         }
         val key = HistoryDb.key(cam, oi.fileName, oi.compressedSize, oi.captureDate)
         val original = settings.btSize == BtImageSize.ORIGINAL
-        if (history.isDone(key)) {
+        // Same record as a Wi-Fi resized copy, so neither path saves the picture twice.
+        val smallKey = HistoryDb.resizedKey(cam, oi.fileName, Pick.MP2, oi.captureDate)
+        val smallDone = !original && (history.isDone(smallKey) || history.isDone(HistoryDb.resizedKey(cam, oi.fileName, Pick.MP8, oi.captureDate)))
+        if (history.isDone(key) || smallDone) {
             // Already here from Wi-Fi: let the camera clear it with the smallest image it has.
             // A timeout here closes the link (BtcClient), so nothing runs on a desynced stream.
             LogBook.i("bt", "${oi.fileName} 已同步过，只让相机清除待传标记")
@@ -351,13 +355,14 @@ class BtTransfer(
                 else -> throw PtpException(r.code, "${oi.fileName} 无 2MP 图（${Ptp.opName(r.code)}）")
             }
         }
-        val name = if (data != null) previewName(oi.fileName) else oi.fileName
+        val name = if (data != null) HistoryDb.resizedName(oi.fileName, Pick.MP2) else oi.fileName
         val sub = writer.subPath(settings, kind ?: FileKind.JPEG, oi.captureDate)
         // A re-listed picture (or the JPEG of a RAW+JPEG pair) would otherwise land twice.
         val existing = runCatching { writer.findExisting(settings.destination, sub, name) }.getOrNull()
         if (existing != null && existing.size == (data?.size?.toLong() ?: oi.compressedSize)) {
             LogBook.i("bt", "目标位置已有 $name，不重复保存")
             if (data == null) history.markDone(key, cam, oi.fileName, oi.compressedSize, oi.captureDate, existing.uri.toString())
+            else history.markDone(smallKey, cam, name, existing.size, oi.captureDate, existing.uri.toString())
             return false
         }
         val target = writer.create(settings.destination, sub, name, captureMillis(oi.captureDate))
@@ -389,16 +394,12 @@ class BtTransfer(
             throw t
         }
         if (data == null) history.markDone(key, cam, oi.fileName, oi.compressedSize, oi.captureDate, target.uri.toString())
+        else history.markDone(smallKey, cam, name, data.size.toLong(), oi.captureDate, target.uri.toString())
         val bytes = data?.size?.toLong() ?: oi.compressedSize
         val secs = (System.currentTimeMillis() - t0).coerceAtLeast(1) / 1000.0
         LogBook.i("bt", "经蓝牙收到 ${target.finalName}（${bytes / 1024} KB，%.0f KB/s）".format(bytes / 1024.0 / secs))
         onSaved(target.finalName)
         return true
-    }
-
-    private fun previewName(n: String): String {
-        val base = n.substringBeforeLast('.')
-        return "${base}_2MP.JPG"
     }
 
     private fun captureMillis(d: String): Long? = runCatching {

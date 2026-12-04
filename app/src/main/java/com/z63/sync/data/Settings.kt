@@ -31,6 +31,30 @@ enum class FileKind(val label: String, val extensions: Set<String>) {
     }
 }
 
+/**
+ * What gets saved for a shot. Auto sync takes any combination (2MP and 8MP exclude each other);
+ * a manual download in the camera tab takes one of the four photo choices.
+ */
+enum class Pick(val label: String) {
+    MP2("2MP"), MP8("8MP"), ORIGINAL("原片"), RAW("RAW"), VIDEO("视频");
+
+    val resized get() = this == MP2 || this == MP8
+    /** Long edge of the phone-side resize: Nikon's 2MP is 1920×1280, its 8MP 3840×2560. */
+    val longEdge get() = if (this == MP2) 1920 else 3840
+    /** GetLssImage size code. */
+    val lssCode get() = if (this == MP2) 3 else 4
+
+    companion object {
+        /** The original file of this kind, as auto sync picks it. */
+        fun of(kind: FileKind?): Pick? = when (kind) {
+            FileKind.JPEG, FileKind.HEIF -> ORIGINAL
+            FileKind.RAW -> RAW
+            FileKind.VIDEO -> VIDEO
+            null -> null
+        }
+    }
+}
+
 /** What the camera sends over Bluetooth while it is off. */
 enum class BtImageSize { PREVIEW, ORIGINAL }
 
@@ -48,7 +72,12 @@ sealed interface Destination {
 
 data class AppSettings(
     val mode: LinkMode = LinkMode.AP,
-    val kinds: Set<FileKind> = setOf(FileKind.JPEG),
+    val picks: Set<Pick> = setOf(Pick.ORIGINAL),
+    /**
+     * When each pick was last switched on (PTP date). In "new only" mode a pick added later only
+     * applies to shots taken after that, so adding 2MP does not fetch months of earlier shots.
+     */
+    val pickSince: Map<Pick, String> = emptyMap(),
     val scope: SyncScope = SyncScope.NEW_ONLY,
     val destination: Destination = Destination.Media("Pictures/ZSync"),
     val separateByKind: Boolean = false,
@@ -75,6 +104,8 @@ class SettingsRepo(private val ctx: Context) {
     private object K {
         val mode = stringPreferencesKey("mode")
         val kinds = stringSetPreferencesKey("kinds")
+        val picks = stringSetPreferencesKey("picks")
+        val pickSince = stringSetPreferencesKey("pick_since")
         val scope = stringPreferencesKey("scope")
         val destKind = stringPreferencesKey("dest_kind")
         val destValue = stringPreferencesKey("dest_value")
@@ -101,8 +132,14 @@ class SettingsRepo(private val ctx: Context) {
         val d = AppSettings()
         return AppSettings(
             mode = p[K.mode]?.let { runCatching { LinkMode.valueOf(it) }.getOrNull() } ?: d.mode,
-            kinds = p[K.kinds]?.mapNotNull { runCatching { FileKind.valueOf(it) }.getOrNull() }?.toSet()
-                ?: d.kinds,
+            picks = p[K.picks]?.mapNotNull { runCatching { Pick.valueOf(it) }.getOrNull() }?.toSet()
+                // Before 0.4 the setting was a set of file kinds.
+                ?: p[K.kinds]?.mapNotNull { runCatching { Pick.of(FileKind.valueOf(it)) }.getOrNull() }?.toSet()?.ifEmpty { null }
+                ?: d.picks,
+            pickSince = p[K.pickSince].orEmpty().mapNotNull { e ->
+                val (k, v) = e.split('=', limit = 2).takeIf { it.size == 2 } ?: return@mapNotNull null
+                runCatching { Pick.valueOf(k) }.getOrNull()?.let { it to v }
+            }.toMap(),
             scope = p[K.scope]?.let { runCatching { SyncScope.valueOf(it) }.getOrNull() } ?: d.scope,
             destination = when (p[K.destKind]) {
                 "tree" -> Destination.Tree(p[K.destValue].orEmpty(), p[K.destLabel].orEmpty())
@@ -132,7 +169,8 @@ class SettingsRepo(private val ctx: Context) {
         ctx.store.edit { p ->
             val n = block(parse(p))
             p[K.mode] = n.mode.name
-            p[K.kinds] = n.kinds.map { it.name }.toSet()
+            p[K.picks] = n.picks.map { it.name }.toSet()
+            p[K.pickSince] = n.pickSince.map { (k, v) -> "${k.name}=$v" }.toSet()
             p[K.scope] = n.scope.name
             when (val dst = n.destination) {
                 is Destination.Media -> {

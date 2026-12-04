@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.4.0] - 2026-12-04
+
+### Added
+- Optional resized copies for auto sync and manual downloads: 2MP or 8MP JPEG per shot (`NAME_2MP.JPG` / `NAME_8MP.JPG`, long edge 1920 / 3840 px, shooting EXIF kept). The camera's own resized image is used when it offers one; otherwise the phone shrinks the shot's JPEG/HEIF. A RAW-only shot gets one only when the camera makes it.
+- Camera tab: tap a picture for a full-screen preview (swipe between files, pinch or double-tap to zoom) with a download button; long press to select several and download as 2MP, 8MP, 原片 or RAW.
+- In-app update: Settings → 版本 checks for a new version at startup and on demand, verifies the APK's SHA-256 and hands it to the Android installer.
+- Update service on the log worker (`POST /release`, `GET /update`, `GET /update/apk`); CI publishes each tagged APK to it.
+
+### Changed
+- Auto sync file types are a multi-select of 2MP, 8MP, 原片 (JPEG/HEIF), RAW and 视频; 2MP and 8MP exclude each other. Upgrading keeps the old choice (JPEG/HEIF → 原片, RAW → RAW, video → 视频).
+- In "new only" scope, a file type switched on later applies only to shots taken after it was switched on.
+- A 2MP picture received over Bluetooth and a 2MP copy made over Wi-Fi share one record, so a picture is not saved twice.
+- An interrupted sync resumes after an in-app update.
+- GitHub releases carry only the APK; SHA256SUMS.txt is no longer attached. Release notes come from the matching CHANGELOG entry.
+
 ## [0.3.1] - 2026-11-29
 
 A review of the whole sync path. These fixes come from reading the code and are checked by the build and the unit tests only, not on a camera.

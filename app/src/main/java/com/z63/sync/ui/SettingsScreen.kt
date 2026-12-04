@@ -46,7 +46,7 @@ import androidx.compose.ui.unit.dp
 import com.z63.sync.App
 import com.z63.sync.data.AppSettings
 import com.z63.sync.data.Destination
-import com.z63.sync.data.FileKind
+import com.z63.sync.data.Pick
 import com.z63.sync.data.SyncScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -76,21 +76,21 @@ fun SettingsScreen(act: MainActivity, app: App) {
         Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Section("同步哪些文件")
+        Section("自动同步哪些文件")
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FileKind.entries.forEach { k ->
+            Pick.entries.forEach { p ->
                 FilterChip(
-                    selected = k in s.kinds,
-                    onClick = {
-                        upd { cur ->
-                            val n = if (k in cur.kinds) cur.kinds - k else cur.kinds + k
-                            cur.copy(kinds = n.ifEmpty { setOf(FileKind.JPEG) })
-                        }
-                    },
-                    label = { Text(k.label + " (" + k.extensions.joinToString("/") { it.lowercase() } + ")") },
+                    selected = p in s.picks,
+                    onClick = { upd { togglePick(it, p) } },
+                    label = { Text(if (p == Pick.ORIGINAL) "原片 JPEG/HEIF" else p.label) },
                 )
             }
         }
+        Hint(
+            "2MP / 8MP：每张照片另存一张缩小的 JPEG（原名_2MP.JPG），保留拍摄信息；相机不提供缩图时，" +
+                "手机先取 JPEG/HEIF 原片再缩小。只拍 RAW 的照片只能用相机给的缩图。2MP 和 8MP 只能选一个。" +
+                "新勾选的项只对之后拍的照片生效（“同步卡上全部照片”除外）。",
+        )
         Choice("只同步新拍的照片", s.scope == SyncScope.NEW_ONLY) { upd { it.copy(scope = SyncScope.NEW_ONLY) } }
         Choice("同步卡上全部照片", s.scope == SyncScope.ALL) { upd { it.copy(scope = SyncScope.ALL) } }
         Hint("“新照片”指第一次连接这台相机之后拍的照片。已传过、或目标位置已有同名同大小的文件，都会跳过。连续失败 3 次的文件会暂停重试，可在“相机”页手动选中重下。")
@@ -184,6 +184,9 @@ fun SettingsScreen(act: MainActivity, app: App) {
         }
         Hint("App 以前台服务运行，划掉最近任务也不会停止。界面重新打开时直接接上正在进行的传输，不会重启连接。")
 
+        Section("版本")
+        VersionRow()
+
         Section("记录")
         Toggle("出错或闪退后自动上传日志", s.logAutoUpload) { v -> upd { it.copy(logAutoUpload = v) } }
         Hint("日志发到开发者的服务器，用来排查连接问题。也可以在“日志”页手动上传。")
@@ -235,4 +238,18 @@ private fun Toggle(label: String, value: Boolean, onChange: (Boolean) -> Unit) {
         Text(label, Modifier.weight(1f))
         Switch(checked = value, onCheckedChange = null)
     }
+}
+
+/** Adds or removes one auto-sync pick; 2MP and 8MP exclude each other and at least one stays. */
+private fun togglePick(cur: AppSettings, p: Pick): AppSettings {
+    if (p in cur.picks) {
+        val n = cur.picks - p
+        return if (n.isEmpty()) cur else cur.copy(picks = n, pickSince = cur.pickSince - p)
+    }
+    val other = when (p) { Pick.MP2 -> Pick.MP8; Pick.MP8 -> Pick.MP2; else -> null }
+    val now = java.text.SimpleDateFormat("yyyyMMdd'T'HHmmss", java.util.Locale.US).format(java.util.Date())
+    return cur.copy(
+        picks = cur.picks + p - setOfNotNull(other),
+        pickSince = cur.pickSince - setOfNotNull(other) + (p to now),
+    )
 }

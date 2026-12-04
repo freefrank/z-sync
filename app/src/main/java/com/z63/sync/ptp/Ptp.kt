@@ -46,6 +46,9 @@ object Ptp {
     // Nikon vendor operations (libgphoto2 ptp.h naming)
     const val OC_NIKON_GET_VENDOR_PROP_CODES = 0x90CA
     const val OC_NIKON_CHECK_EVENT = 0x90C7
+    const val OC_NIKON_GET_LARGE_THUMB = 0x90C4
+    /** GetLssImage [handle, size code, 0]: a camera-made JPEG (3 = 2MP, 4 = 8MP). */
+    const val OC_NIKON_GET_LSS_IMAGE = 0x9522
     const val OC_NIKON_DEVICE_READY = 0x90C8
     const val OC_NIKON_GET_OBJECT_SIZE = 0x9421
     const val OC_NIKON_GET_PARTIAL_OBJECT_EX = 0x9431

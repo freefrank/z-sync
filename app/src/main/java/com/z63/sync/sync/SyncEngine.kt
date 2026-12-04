@@ -9,6 +9,7 @@ import com.z63.sync.data.HistoryDb
 import com.z63.sync.data.Identity
 import com.z63.sync.data.LinkMode
 import com.z63.sync.data.OutputTarget
+import com.z63.sync.data.Pick
 import com.z63.sync.data.SettingsRepo
 import com.z63.sync.data.SyncScope
 import com.z63.sync.net.CameraEndpoint
@@ -35,6 +36,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import android.graphics.Bitmap
+import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
@@ -68,7 +71,15 @@ data class SyncState(
 
 enum class FileStatus { DONE, QUEUED, OLD, FILTERED, FAILED }
 
-data class CamFile(val info: ObjectInfo, val size: Long, val kind: FileKind?, val status: FileStatus)
+/** [small] is the shot's resized copy (2MP/8MP) the app has made or queued, with its status. */
+data class CamFile(
+    val info: ObjectInfo,
+    val size: Long,
+    val kind: FileKind?,
+    val status: FileStatus,
+    val small: Pick? = null,
+    val smallStatus: FileStatus? = null,
+)
 
 /**
  * Owns the whole sync lifecycle and outlives the UI: connect, pair if needed, scan, transfer,
@@ -116,6 +127,8 @@ class SyncEngine(
     private class StaleHandle : java.io.IOException("句柄已失效")
     private class CameraBusy : java.io.IOException("相机忙，稍后重试")
     private class NoSpace : java.io.IOException("手机存储空间不足，已暂停传输")
+    /** Cannot be made at all (RAW-only shot without camera resize, undecodable file): no retries. */
+    private class Unavailable(msg: String) : java.io.IOException(msg)
     private fun isNoSpace(t: Throwable): Boolean {
         var c: Throwable? = t
         while (c != null) {
@@ -129,6 +142,7 @@ class SyncEngine(
     companion object {
         private const val MAX_FAILURES = 3
         private const val RESERVE_BYTES = 64L shl 20
+        private val RESIZED = listOf(Pick.MP2, Pick.MP8)
         private val CHANGE_EVENTS = setOf(
             Ptp.EC_OBJECT_ADDED, Ptp.EC_NIKON_OBJECT_ADDED_IN_SDRAM, Ptp.EC_STORE_ADDED, Ptp.EC_STORE_REMOVED,
             Ptp.EC_STORAGE_INFO_CHANGED, Ptp.EC_OBJECT_REMOVED,
@@ -141,7 +155,24 @@ class SyncEngine(
     private val bytesWindow = ArrayDeque<Pair<Long, Long>>()
     private val totalBytes = AtomicLong()
 
-    private data class Job2(val info: ObjectInfo, val size: Long, val key: String, val sub: String, val kind: FileKind?)
+    /**
+     * One file to save. For a resized copy [info] is the object asked of the camera (JPEG, else
+     * HEIF, else RAW), [resize] the size and [source] the JPEG/HEIF the phone shrinks when the
+     * camera cannot.
+     */
+    private data class Job2(
+        val info: ObjectInfo,
+        val size: Long,
+        val key: String,
+        val sub: String,
+        val kind: FileKind?,
+        val name: String = info.fileName,
+        val resize: Pick? = null,
+        val source: ObjectInfo? = null,
+    )
+
+    /** GetLssImage size codes the camera refused in this session. */
+    private val lssRefused = ConcurrentHashMap.newKeySet<Int>()
 
     // ------------------------------------------------------------------ public API
 
@@ -193,20 +224,87 @@ class SyncEngine(
     /** Subnet sweep is only done when no camera address is known or the user asks for it. */
     @Volatile private var forceDiscovery = false
 
-    /** Queue files picked in the browser regardless of the "new only" rule. */
-    fun requestFiles(handles: Collection<Int>) {
-        val cam = session?.cameraId ?: return
-        handles.mapNotNull { infoCache[it] }.forEach { oi ->
-            val k = HistoryDb.key(cam, oi.fileName, sizeCache[oi.handle] ?: oi.compressedSize, oi.captureDate)
-            manual += k
-            failures.remove(k)
+    /**
+     * Queue files picked in the camera tab regardless of the "new only" rule. Per selected file:
+     * 2MP/8MP is one resized copy of its shot, 原片 the shot's JPEG/HEIF (the file itself when
+     * there is none), RAW the shot's RAW. Videos always come as they are. Returns how many
+     * selected files had nothing of the asked kind (RAW asked for a JPEG-only shot), or -1 when
+     * no camera is connected.
+     */
+    fun requestFiles(handles: Collection<Int>, pick: Pick): Int {
+        val s = session ?: return -1
+        val cam = s.cameraId
+        val camResize = Ptp.OC_NIKON_GET_LSS_IMAGE in s.info.operations
+        var missing = 0
+        for (h in handles) {
+            val oi = infoCache[h] ?: continue
+            val kind = FileKind.of(oi.fileName)
+            val shot = if (kind == FileKind.VIDEO) listOf(oi) else shotFiles(oi)
+            val key = when {
+                kind == FileKind.VIDEO -> originalKey(cam, oi)
+                pick.resized -> resizeSource(shot)
+                    ?.takeIf { camResize || shot.any { o -> isPhoto(FileKind.of(o.fileName)) } }
+                    ?.let { HistoryDb.resizedKey(cam, it.fileName, pick, it.captureDate) }
+                pick == Pick.RAW -> shot.firstOrNull { FileKind.of(it.fileName) == FileKind.RAW }?.let { originalKey(cam, it) }
+                else -> originalKey(cam, shot.firstOrNull { isPhoto(FileKind.of(it.fileName)) } ?: oi)
+            }
+            if (key == null) { missing++; continue }
+            manual += key
+            failures.remove(key)
         }
         hints.trySend(Unit)
+        return missing
     }
 
     suspend fun thumbnail(handle: Int): ByteArray? = withContext(Dispatchers.IO) {
         session?.let { s -> runCatching { s.client.thumb(handle) }.getOrNull() }
     }
+
+    /**
+     * A screen-sized picture for the preview: the camera's large thumbnail or 2MP image when it
+     * offers one, otherwise the JPEG/HEIF original (for a RAW, its shot's) decoded at [longEdge].
+     */
+    suspend fun preview(handle: Int, longEdge: Int): Bitmap? = withContext(Dispatchers.IO) {
+        val s = session ?: return@withContext null
+        val oi = infoCache[handle] ?: return@withContext null
+        val kind = FileKind.of(oi.fileName)
+        if (kind == null || kind == FileKind.VIDEO) return@withContext null
+        val src = if (isPhoto(kind)) oi else shotFiles(oi).firstOrNull { isPhoto(FileKind.of(it.fileName)) }
+        val asks = buildList {
+            if (Ptp.OC_NIKON_GET_LARGE_THUMB in s.info.operations) add(Ptp.OC_NIKON_GET_LARGE_THUMB to intArrayOf(oi.handle))
+            if (Ptp.OC_NIKON_GET_LSS_IMAGE in s.info.operations && Pick.MP2.lssCode !in lssRefused) {
+                add(Ptp.OC_NIKON_GET_LSS_IMAGE to intArrayOf(oi.handle, Pick.MP2.lssCode, 0))
+            }
+        }
+        for ((op, params) in asks) {
+            val d = runCatching { s.client.transact(op, params) }.getOrNull()?.takeIf { it.first.ok() }?.second
+            if (d != null && d.isNotEmpty()) runCatching { Resizer.decode(d, longEdge) }.getOrNull()?.let { return@withContext it }
+        }
+        src ?: return@withContext null
+        val size = sizeCache[src.handle] ?: s.size64(src)
+        if (size <= 0 || size > (80L shl 20)) return@withContext null
+        val buf = ByteArrayOutputStream(size.toInt())
+        Downloader(s.client, useEx = s.useEx).download(src.handle, 0, size, buf) {}
+        runCatching { Resizer.decode(buf.toByteArray(), longEdge) }
+            .onFailure { LogBook.w("engine", "无法解码 ${src.fileName}", it) }.getOrNull()
+    }
+
+    private fun originalKey(cam: String, oi: ObjectInfo) =
+        HistoryDb.key(cam, oi.fileName, sizeCache[oi.handle] ?: oi.compressedSize, oi.captureDate)
+
+    /** Files of one shot share folder and base name (DSC_0001.JPG + DSC_0001.NEF). */
+    private fun shotKey(oi: ObjectInfo) = "${oi.parent}|${oi.fileName.substringBeforeLast('.').uppercase()}"
+
+    private fun shotFiles(oi: ObjectInfo): List<ObjectInfo> {
+        val k = shotKey(oi)
+        return infoCache.values.filter { !it.isFolder && shotKey(it) == k }.ifEmpty { listOf(oi) }
+    }
+
+    private fun isPhoto(k: FileKind?) = k == FileKind.JPEG || k == FileKind.HEIF
+
+    /** What the camera is asked to resize: the JPEG, else the HEIF, else the RAW. */
+    private fun resizeSource(shot: List<ObjectInfo>): ObjectInfo? =
+        listOf(FileKind.JPEG, FileKind.HEIF, FileKind.RAW).firstNotNullOfOrNull { k -> shot.firstOrNull { FileKind.of(it.fileName) == k } }
 
     // ------------------------------------------------------------------ main loop
 
@@ -373,7 +471,8 @@ class SyncEngine(
         refusedScans = 0; bleYields = 0; bleAwayWait = 60_000L
         infoCache.clear(); sizeCache.clear(); cacheLoadedFor = null; listedOnce = false
         LogBook.i("engine", "已连接 ${s.info.manufacturer} ${s.info.model} 固件 ${s.info.deviceVersion}，支持 ${s.info.operations.size} 个命令")
-        LogBook.d("engine", "ops: " + s.info.operations.sorted().joinToString { "%04X".format(it) })
+        LogBook.i("engine", "ops: " + s.info.operations.sorted().joinToString { "%04X".format(it) })
+        lssRefused.clear()
         _state.update { it.copy(camera = s.info.model, via = ep.via, connections = 1) }
         if (settings.mode == LinkMode.STA && settings.staHost != ep.host) {
             settingsRepo.update { it.copy(staHost = ep.host) }
@@ -564,16 +663,60 @@ class SyncEngine(
         val toQueue = ArrayList<Job2>()
         val queuedKeys = HashSet<String>()
         var skippedNow = 0
+        val done = history.doneKeys(cam)
+        // A pick switched on later only covers shots taken after that ("new only" mode).
+        fun isOld(oi: ObjectInfo, pick: Pick) =
+            settings.scope == SyncScope.NEW_ONLY && norm(oi.captureDate) <= maxOf(since, settings.pickSince[pick].orEmpty())
+
+        // Resized copies, one per shot (a RAW+JPEG pair gives one).
+        val smallOf = HashMap<String, Pair<Pick, FileStatus>>()
+        val camResize = Ptp.OC_NIKON_GET_LSS_IMAGE in s.info.operations
+        val shots = files.filter { val k = FileKind.of(it.fileName); k != null && k != FileKind.VIDEO }.groupBy(::shotKey)
+        for ((sk, shot) in shots) {
+            val src = resizeSource(shot) ?: continue
+            val photo = shot.firstOrNull { isPhoto(FileKind.of(it.fileName)) }
+            for (r in RESIZED) {
+                val key = HistoryDb.resizedKey(cam, src.fileName, r, src.captureDate)
+                // A RAW-only shot has nothing to shrink unless the camera makes the copy itself.
+                if (photo == null && !camResize && key !in done) continue
+                var st = when {
+                    key in done -> FileStatus.DONE
+                    key in manual -> FileStatus.QUEUED
+                    r !in settings.picks -> null
+                    (failures[key] ?: 0) >= MAX_FAILURES -> FileStatus.FAILED
+                    isOld(src, r) -> FileStatus.OLD
+                    else -> FileStatus.QUEUED
+                } ?: continue
+                if (st == FileStatus.QUEUED && !queuedKeys.add(key)) st = FileStatus.DONE
+                if (st == FileStatus.QUEUED) {
+                    val name = HistoryDb.resizedName(src.fileName, r)
+                    val sub = writer.subPath(settings, FileKind.JPEG, src.captureDate)
+                    // Also catches copies Bluetooth saved before it kept a record.
+                    val existing = runCatching { writer.findExisting(settings.destination, sub, name) }.getOrNull()
+                    if (existing != null && existing.size > 0) {
+                        history.markDone(key, cam, name, existing.size, src.captureDate, existing.uri.toString())
+                        st = FileStatus.DONE
+                        skippedNow++
+                    } else {
+                        toQueue += Job2(src, if (r == Pick.MP2) 1_500_000L else 5_000_000L, key, sub, FileKind.JPEG, name, r, photo)
+                    }
+                }
+                val prev = smallOf[sk]
+                if (prev == null || st == FileStatus.QUEUED || (st == FileStatus.DONE && prev.second != FileStatus.QUEUED)) smallOf[sk] = r to st
+            }
+        }
+
         for (oi in files) {
             val kind = FileKind.of(oi.fileName)
+            val pick = Pick.of(kind)
             val size = sizeCache[oi.handle] ?: s.size64(oi).also { sizeCache[oi.handle] = it }
             val key = HistoryDb.key(cam, oi.fileName, size, oi.captureDate)
             val status = when {
-                history.isDone(key) -> FileStatus.DONE
+                key in done -> FileStatus.DONE
                 key in manual -> FileStatus.QUEUED
-                kind == null || kind !in settings.kinds -> FileStatus.FILTERED
+                pick == null || pick !in settings.picks -> FileStatus.FILTERED
                 (failures[key] ?: 0) >= MAX_FAILURES -> FileStatus.FAILED
-                settings.scope == SyncScope.NEW_ONLY && norm(oi.captureDate) <= since -> FileStatus.OLD
+                isOld(oi, pick) -> FileStatus.OLD
                 else -> FileStatus.QUEUED
             }
             var st = status
@@ -590,7 +733,8 @@ class SyncEngine(
                     toQueue += Job2(oi, size, key, sub, kind)
                 }
             }
-            list += CamFile(oi, size, kind, st)
+            val small = if (kind == FileKind.VIDEO) null else smallOf[shotKey(oi)]
+            list += CamFile(oi, size, kind, st, small?.first, small?.second)
         }
         list.sortByDescending { norm(it.info.captureDate) }
         _files.value = list
@@ -683,7 +827,7 @@ class SyncEngine(
     private suspend fun queueSize() = queueLock.withLock { queue.size }
 
     private suspend fun nextJob(): Job2? = queueLock.withLock {
-        queue.removeFirstOrNull()?.also { inFlight[it.key] = Active(it.info.fileName, it.size, 0) }
+        queue.removeFirstOrNull()?.also { inFlight[it.key] = Active(it.name, it.size, 0) }
     }
 
     // ------------------------------------------------------------------ transfer
@@ -752,14 +896,13 @@ class SyncEngine(
                             queueLock.withLock { queue.addFirst(job) }
                             throw err
                         }
-                        val n = (failures[job.key] ?: 0) + 1
+                        val n = if (err is Unavailable) MAX_FAILURES else (failures[job.key] ?: 0) + 1
                         failures[job.key] = n
-                        LogBook.e("engine", "传输失败 ${job.info.fileName}（第 $n 次）", err)
+                        if (err is Unavailable) LogBook.w("engine", "跳过 ${job.name}：${err.message}")
+                        else LogBook.e("engine", "传输失败 ${job.name}（第 $n 次）", err)
                         _state.update { it.copy(failed = it.failed + 1) }
                         partials.remove(job.key)?.discardWrite()
-                        if (n >= MAX_FAILURES) {
-                            _files.update { l -> l.map { if (it.info.handle == job.info.handle) it.copy(status = FileStatus.FAILED) else it } }
-                        }
+                        if (n >= MAX_FAILURES) markFile(job, FileStatus.FAILED)
                     }
                     publishProgress()
                 }
@@ -776,24 +919,40 @@ class SyncEngine(
     @Volatile private var endpoint: CameraEndpoint? = null
     private fun sessionFactory() = endpoint?.socketFactory ?: javax.net.SocketFactory.getDefault()
 
-    private suspend fun transferOne(s: CameraSession, job: Job2, settings: AppSettings) {
-        val dest = settings.destination
-        // Handles can be reused after a card swap: confirm the object is still the same file.
-        when (val r = s.lookup(job.info.handle)) {
-            is CameraSession.Lookup.Found -> if (r.info.fileName != job.info.fileName || r.info.captureDate != job.info.captureDate) {
-                LogBook.w("engine", "${job.info.fileName} 的句柄已指向 ${r.info.fileName}，清除缓存并重新读取列表")
+    /** Handles can be reused after a card swap: confirm the object is still the same file. */
+    private suspend fun verify(s: CameraSession, info: ObjectInfo) {
+        when (val r = s.lookup(info.handle)) {
+            is CameraSession.Lookup.Found -> if (r.info.fileName != info.fileName || r.info.captureDate != info.captureDate) {
+                LogBook.w("engine", "${info.fileName} 的句柄已指向 ${r.info.fileName}，清除缓存并重新读取列表")
                 dropCache()
                 throw StaleHandle()
             }
             CameraSession.Lookup.Gone -> {
-                LogBook.i("engine", "${job.info.fileName} 已不在相机上")
-                infoCache.remove(job.info.handle); sizeCache.remove(job.info.handle)
-                history.deleteObjects(s.cameraId, listOf(job.info.handle))
+                LogBook.i("engine", "${info.fileName} 已不在相机上")
+                infoCache.remove(info.handle); sizeCache.remove(info.handle)
+                history.deleteObjects(s.cameraId, listOf(info.handle))
                 throw StaleHandle()
             }
             CameraSession.Lookup.Unknown -> throw CameraBusy()
             is CameraSession.Lookup.Failed -> throw java.io.IOException("相机拒绝读取文件信息（${Ptp.opName(r.code)}）")
         }
+    }
+
+    /** Shows a finished or failed job on its tiles: the file itself, or every file of the shot for a resized copy. */
+    private fun markFile(job: Job2, st: FileStatus) {
+        val pick = job.resize
+        if (pick == null) {
+            _files.update { l -> l.map { if (it.info.handle == job.info.handle) it.copy(status = st) else it } }
+        } else {
+            val k = shotKey(job.info)
+            _files.update { l -> l.map { if (it.kind != FileKind.VIDEO && shotKey(it.info) == k) it.copy(small = pick, smallStatus = st) else it } }
+        }
+    }
+
+    private suspend fun transferOne(s: CameraSession, job: Job2, settings: AppSettings) {
+        val dest = settings.destination
+        verify(s, job.info)
+        if (job.resize != null) return transferResized(s, job, settings)
         val free = writer.freeBytes(dest)
         if (free >= 0 && free < job.size - (partials[job.key]?.written ?: 0) + RESERVE_BYTES) throw NoSpace()
         var target = partials[job.key]
@@ -802,7 +961,7 @@ class SyncEngine(
             val onDisk = writer.sizeOf(target.uri)
             if (onDisk == target.written && onDisk > 0) append = true else target.written = 0
         } else {
-            target = writer.create(dest, job.sub, job.info.fileName, captureMillis(job.info.captureDate))
+            target = writer.create(dest, job.sub, job.name, captureMillis(job.info.captureDate))
             partials[job.key] = target
         }
         val start = target.written
@@ -832,7 +991,59 @@ class SyncEngine(
                 recent = (listOf(target.finalName) + it.recent).take(30),
             )
         }
-        _files.update { l -> l.map { if (it.info.handle == job.info.handle) it.copy(status = FileStatus.DONE) else it } }
+        markFile(job, FileStatus.DONE)
+    }
+
+    /** A resized copy: made by the camera when it offers GetLssImage, else shrunk here from the JPEG/HEIF. */
+    private suspend fun transferResized(s: CameraSession, job: Job2, settings: AppSettings) {
+        val pick = job.resize!!
+        val t0 = System.currentTimeMillis()
+        val data = cameraResize(s, job.info, pick) ?: run {
+            val src = job.source ?: throw Unavailable("只有 RAW，相机不提供 ${pick.label} 缩图")
+            if (src.handle != job.info.handle) verify(s, src)
+            val size = sizeCache[src.handle] ?: s.size64(src)
+            val buf = ByteArrayOutputStream(size.coerceAtMost(1L shl 28).toInt())
+            var last = 0L
+            Downloader(s.client, useEx = s.useEx).download(src.handle, 0, size, buf) { off ->
+                countBytes(off - last); last = off
+                inFlight[job.key] = Active(job.name, size, off)
+            }
+            withContext(Dispatchers.Default) {
+                try {
+                    Resizer.shrink(buf.toByteArray(), pick.longEdge, ctx.cacheDir)
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    throw Unavailable("无法解码 ${src.fileName}（${e.message ?: e.javaClass.simpleName}）")
+                }
+            }
+        }
+        val target = writer.create(settings.destination, job.sub, job.name, captureMillis(job.info.captureDate))
+        try {
+            writer.open(target, false).use { it.write(data) }
+            target.finishWrite()
+        } catch (t: Throwable) {
+            target.discardWrite()
+            throw t
+        }
+        history.markDone(job.key, s.cameraId, job.name, data.size.toLong(), job.info.captureDate, target.uri.toString())
+        manual.remove(job.key)
+        LogBook.i("engine", "完成 ${target.finalName}（${data.size / 1024} KB，用时 ${System.currentTimeMillis() - t0} ms）")
+        _state.update { it.copy(done = it.done + 1, recent = (listOf(target.finalName) + it.recent).take(30)) }
+        markFile(job, FileStatus.DONE)
+    }
+
+    /** GetLssImage, only when the camera lists it: an unlisted vendor op may never be answered. */
+    private fun cameraResize(s: CameraSession, info: ObjectInfo, pick: Pick): ByteArray? {
+        if (Ptp.OC_NIKON_GET_LSS_IMAGE !in s.info.operations || pick.lssCode in lssRefused) return null
+        val (r, d) = s.client.transact(Ptp.OC_NIKON_GET_LSS_IMAGE, intArrayOf(info.handle, pick.lssCode, 0))
+        if (r.code == Ptp.RC_DEVICE_BUSY) throw CameraBusy()
+        if (r.ok() && d != null && d.isNotEmpty()) {
+            countBytes(d.size.toLong())
+            return d
+        }
+        LogBook.i("engine", "相机不提供 ${pick.label} 缩图（${Ptp.opName(r.code)}），本次连接改由手机缩小原片")
+        lssRefused += pick.lssCode
+        return null
     }
 
     private fun captureMillis(d: String): Long? = runCatching {

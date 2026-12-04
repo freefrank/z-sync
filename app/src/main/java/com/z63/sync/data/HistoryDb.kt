@@ -188,5 +188,12 @@ class HistoryDb(ctx: Context) : SQLiteOpenHelper(ctx, "history.db", null, 2) {
 
     companion object {
         fun key(camera: String, name: String, size: Long, captured: String) = "$camera|$name|$size|$captured"
+
+        /** Saved name of a resized copy, shared by Wi-Fi and Bluetooth. */
+        fun resizedName(fileName: String, pick: Pick) = "${fileName.substringBeforeLast('.')}_${pick.label}.JPG"
+
+        /** A resized copy's size is only known once made, so its key has none. */
+        fun resizedKey(camera: String, fileName: String, pick: Pick, captured: String) =
+            key(camera, resizedName(fileName, pick), 0, captured)
     }
 }

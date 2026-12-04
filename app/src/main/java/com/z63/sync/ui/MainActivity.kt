@@ -27,6 +27,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -50,7 +51,10 @@ class MainActivity : ComponentActivity() {
             if (!App.instance.engine.isRunning) SyncService.start(this, action)
         }
         setContent {
-            ZTheme { Root(this) }
+            ZTheme {
+                Root(this)
+                UpdateDialog(this)
+            }
         }
     }
 
@@ -96,6 +100,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun Root(act: MainActivity) {
+    LaunchedEffect(Unit) { com.z63.sync.update.Updater.check(manual = false) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val app = App.instance
     Scaffold(
