@@ -55,6 +55,9 @@ enum class Pick(val label: String) {
     }
 }
 
+/** [AppSettings.pickSince] placeholder: set from the next complete card listing. */
+const val PICK_PENDING = "pending"
+
 /** What the camera sends over Bluetooth while it is off. */
 enum class BtImageSize { PREVIEW, ORIGINAL }
 
@@ -74,8 +77,9 @@ data class AppSettings(
     val mode: LinkMode = LinkMode.AP,
     val picks: Set<Pick> = setOf(Pick.ORIGINAL),
     /**
-     * When each pick was last switched on (PTP date). In "new only" mode a pick added later only
-     * applies to shots taken after that, so adding 2MP does not fetch months of earlier shots.
+     * Cut-off per pick, in the camera's clock: the newest capture on the card when the pick was
+     * switched on ([PICK_PENDING] until the next full listing). In "new only" mode a pick added
+     * later only covers later shots, so adding 2MP does not fetch months of earlier ones.
      */
     val pickSince: Map<Pick, String> = emptyMap(),
     val scope: SyncScope = SyncScope.NEW_ONLY,

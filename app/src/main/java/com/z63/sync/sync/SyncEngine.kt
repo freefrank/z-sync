@@ -9,6 +9,7 @@ import com.z63.sync.data.HistoryDb
 import com.z63.sync.data.Identity
 import com.z63.sync.data.LinkMode
 import com.z63.sync.data.OutputTarget
+import com.z63.sync.data.PICK_PENDING
 import com.z63.sync.data.Pick
 import com.z63.sync.data.SettingsRepo
 import com.z63.sync.data.SyncScope
@@ -255,6 +256,10 @@ class SyncEngine(
         hints.trySend(Unit)
         return missing
     }
+
+    /** Newest capture date on the connected camera's card (camera clock), or null when not connected. */
+    fun newestCapture(): String? =
+        if (session == null) null else _files.value.maxOfOrNull { norm(it.info.captureDate) }
 
     suspend fun thumbnail(handle: Int): ByteArray? = withContext(Dispatchers.IO) {
         session?.let { s -> runCatching { s.client.thumb(handle) }.getOrNull() }
@@ -665,8 +670,18 @@ class SyncEngine(
         var skippedNow = 0
         val done = history.doneKeys(cam)
         // A pick switched on later only covers shots taken after that ("new only" mode).
+        var pickSince = settings.pickSince
+        if (listing.complete && PICK_PENDING in pickSince.values) {
+            // A pick switched on while no listing was at hand: its cut-off is the card as it is now.
+            val newest = files.maxOfOrNull { norm(it.captureDate) } ?: "00000000T000000"
+            fun fill(m: Map<Pick, String>) = m.mapValues { (_, v) -> if (v == PICK_PENDING) newest else v }
+            pickSince = fill(pickSince)
+            settingsRepo.update { it.copy(pickSince = fill(it.pickSince)) }
+            LogBook.i("engine", "新勾选的同步项从 $newest 之后的照片开始")
+        }
+        // A pending cut-off sorts after every date, so nothing is queued for it until it is set.
         fun isOld(oi: ObjectInfo, pick: Pick) =
-            settings.scope == SyncScope.NEW_ONLY && norm(oi.captureDate) <= maxOf(since, settings.pickSince[pick].orEmpty())
+            settings.scope == SyncScope.NEW_ONLY && norm(oi.captureDate) <= maxOf(since, pickSince[pick].orEmpty())
 
         // Resized copies, one per shot (a RAW+JPEG pair gives one).
         val smallOf = HashMap<String, Pair<Pick, FileStatus>>()

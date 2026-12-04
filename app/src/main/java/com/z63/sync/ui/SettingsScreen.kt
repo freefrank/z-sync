@@ -81,7 +81,10 @@ fun SettingsScreen(act: MainActivity, app: App) {
             Pick.entries.forEach { p ->
                 FilterChip(
                     selected = p in s.picks,
-                    onClick = { upd { togglePick(it, p) } },
+                    onClick = {
+                        val newest = app.engine.newestCapture()
+                        upd { togglePick(it, p, newest) }
+                    },
                     label = { Text(if (p == Pick.ORIGINAL) "原片 JPEG/HEIF" else p.label) },
                 )
             }
@@ -240,16 +243,18 @@ private fun Toggle(label: String, value: Boolean, onChange: (Boolean) -> Unit) {
     }
 }
 
-/** Adds or removes one auto-sync pick; 2MP and 8MP exclude each other and at least one stays. */
-private fun togglePick(cur: AppSettings, p: Pick): AppSettings {
+/**
+ * Adds or removes one auto-sync pick; 2MP and 8MP exclude each other and at least one stays.
+ * [newest] is the newest capture on the connected card (camera clock), the new pick's cut-off.
+ */
+private fun togglePick(cur: AppSettings, p: Pick, newest: String?): AppSettings {
     if (p in cur.picks) {
         val n = cur.picks - p
         return if (n.isEmpty()) cur else cur.copy(picks = n, pickSince = cur.pickSince - p)
     }
     val other = when (p) { Pick.MP2 -> Pick.MP8; Pick.MP8 -> Pick.MP2; else -> null }
-    val now = java.text.SimpleDateFormat("yyyyMMdd'T'HHmmss", java.util.Locale.US).format(java.util.Date())
     return cur.copy(
         picks = cur.picks + p - setOfNotNull(other),
-        pickSince = cur.pickSince - setOfNotNull(other) + (p to now),
+        pickSince = cur.pickSince - setOfNotNull(other) + (p to (newest ?: com.z63.sync.data.PICK_PENDING)),
     )
 }

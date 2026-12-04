@@ -21,7 +21,7 @@ If something fails with your body or firmware, export the log (Log tab) and open
   - **Same router (STA):** finds the camera by saved IP, Bonjour (`_ptp._tcp`) or a scan of port 15740 on the subnet. On first connection the app shows a 4-digit code to compare with the camera.
   - **Bluetooth (experimental):** the phone talks to the camera over BLE using SnapBridge's LSS protocol, through Nikon's `libLsSec` library. The app asks the camera to turn on its hotspot and reads the SSID and password, so originals move over Wi-Fi without touching the camera menu.
 - **Receive while the camera is off (experimental):** with "Upload while off" on the camera, a switched-off camera advertises pending pictures. The app fetches them over Bluetooth Classic: a 2 MP preview by default, or the original if you choose (slow). Videos are skipped.
-- **File types:** any combination of JPEG, HEIF (`.HIF`), RAW (`.NEF`/`.NRW`) and video.
+- **What to sync:** any combination of a 2MP or 8MP copy, the JPEG/HEIF (`.HIF`) original, RAW (`.NEF`/`.NRW`) and video.
 - **Scope:** only new shots (taken after the first connection to that camera), or the whole card.
 - **Resized copies (2MP / 8MP):** optionally save one resized JPEG per shot (`NAME_2MP.JPG` or `NAME_8MP.JPG`), long edge 1920 or 3840 px, with the shooting EXIF kept. See [Auto sync](#auto-sync-and-resized-copies).
 - **Automatic detection:** new photos are found from PTP events, Nikon GetEvent polling and a periodic listing check that also keeps the session alive.
