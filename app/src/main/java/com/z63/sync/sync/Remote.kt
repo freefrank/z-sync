@@ -2,7 +2,7 @@ package com.z63.sync.sync
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.RectF
+import android.graphics.Matrix
 import com.z63.sync.ptp.Control
 import com.z63.sync.ptp.LiveView
 import com.z63.sync.ptp.PropDesc
@@ -11,22 +11,23 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Remote shooting over the sync engine's Wi-Fi session: live view, tap-to-focus, shooting
@@ -41,27 +42,47 @@ class Remote(private val engine: SyncEngine) {
         val code get() = desc.code
     }
 
+    /** The picture. It changes with every frame, so the screen reads it apart from [state]. */
+    data class View(
+        val frame: Bitmap? = null,
+        /** AF area in fractions of the shown (turned) picture. */
+        val afBox: Box? = null,
+        val focus: Focus = Focus.NONE,
+        /** Counts taps to focus, so the box can animate in again on each. */
+        val focusTap: Int = 0,
+    )
+
+    /** A short message that fades out by itself. */
+    data class Notice(val text: String, val id: Long)
+
     data class State(
         val connecting: Boolean = false,
         val live: Boolean = false,
-        val frame: Bitmap? = null,
-        /** AF area in frame fractions (0..1). */
-        val afBox: RectF? = null,
-        val focus: Focus = Focus.NONE,
+        /** No Wi-Fi connection to the camera. */
+        val offline: Boolean = false,
+        /** Something that keeps live view from working; stays until it changes. */
+        val problem: String? = null,
         val shooting: Boolean = false,
-        /** Mode, battery and shots left. */
-        val status: List<String> = emptyList(),
         /** Exposure program (0x500E), null when the camera does not say. */
         val mode: Int? = null,
+        val battery: Int? = null,
+        val shotsLeft: Long? = null,
         val controls: Map<Control, Setting> = emptyMap(),
         /** Seconds left on the self-timer, null when it is not running. */
         val countdown: Int? = null,
-        val message: String? = null,
+        val countdownTotal: Int = 0,
+        val notice: Notice? = null,
         val lastShot: String? = null,
-    )
+        /** Clockwise turn of the shown picture, in degrees. */
+        val turn: Int = 0,
+    ) {
+        val autoIso: Boolean get() = controls[Control.AUTO_ISO]?.desc?.current?.let { it != 0L } == true
+    }
 
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state
+    private val _view = MutableStateFlow(View())
+    val view: StateFlow<View> = _view
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var job: Job? = null
@@ -84,6 +105,14 @@ class Remote(private val engine: SyncEngine) {
     @Volatile private var capturing = false
     private var loggedReply = false
     private var unreadable = 0
+    private val noticeIds = AtomicLong()
+
+    /** Turn from the camera's orientation sensor, null when it does not report one. */
+    @Volatile private var autoTurn: Int? = 0
+    @Volatile private var orientationRaw: Int? = null
+    @Volatile private var orientationSupported = true
+    /** Quarter turns the user added with the rotate button; cleared when the camera turns. */
+    @Volatile private var manualTurns = 0
 
     fun start() {
         scope.launch {
@@ -114,11 +143,21 @@ class Remote(private val engine: SyncEngine) {
                 withContext(NonCancellable) { v?.let { runCatching { it.stop() } } }
                 engine.eventTap = null
                 engine.holdTransfers = false
+                _view.value = View()
                 _state.update {
-                    it.copy(live = false, connecting = false, frame = null, afBox = null, shooting = false, countdown = null, controls = emptyMap())
+                    it.copy(live = false, connecting = false, shooting = false, countdown = null, controls = emptyMap())
                 }
             }
         }
+    }
+
+    private fun notify(text: String?) {
+        _state.update { it.copy(notice = text?.let { t -> Notice(t, noticeIds.incrementAndGet()) }) }
+    }
+
+    /** Clears notice [id] if it is still the one shown. */
+    fun dismiss(id: Long) {
+        _state.update { if (it.notice?.id == id) it.copy(notice = null) else it }
     }
 
     private suspend fun run() {
@@ -126,9 +165,8 @@ class Remote(private val engine: SyncEngine) {
             val s = engine.liveSession
             if (s == null) {
                 lv = null
-                _state.update {
-                    it.copy(live = false, connecting = false, frame = null, controls = emptyMap(), message = "未连接相机：先在“同步”页通过 Wi-Fi 连上相机")
-                }
+                _view.value = View()
+                _state.update { it.copy(live = false, connecting = false, offline = true, problem = null, controls = emptyMap()) }
                 delay(1000)
                 continue
             }
@@ -136,12 +174,14 @@ class Remote(private val engine: SyncEngine) {
             chosen.clear()
             probed = false
             reloadControls = true
+            orientationSupported = true
+            orientationRaw = null
             if (!v.supported) {
-                _state.update { it.copy(live = false, connecting = false, message = "相机在当前连接方式下不支持实时取景") }
+                _state.update { it.copy(live = false, connecting = false, offline = false, problem = "相机在当前连接方式下不支持实时取景") }
                 delay(3000)
                 continue
             }
-            _state.update { it.copy(connecting = true, message = null) }
+            _state.update { it.copy(connecting = true, offline = false, problem = null) }
             try {
                 v.start()
                 lv = v
@@ -155,9 +195,12 @@ class Remote(private val engine: SyncEngine) {
                 lv = null
                 val gone = s.client.isClosed
                 if (!gone) LogBook.w("remote", "实时取景中断", e)
+                _view.value = View()
                 _state.update {
-                    it.copy(live = false, connecting = false, frame = null, afBox = null, controls = emptyMap(),
-                        message = if (gone) "相机连接已断开，等待重连…" else (e.message ?: "实时取景失败"))
+                    it.copy(
+                        live = false, connecting = false, controls = emptyMap(),
+                        problem = if (gone) "相机连接断开了，正在重新连接…" else (e.message ?: "实时取景失败"),
+                    )
                 }
                 delay(if (gone) 1000 else 3000)
             }
@@ -169,6 +212,7 @@ class Remote(private val engine: SyncEngine) {
     private suspend fun loop(v: LiveView) {
         var lastStatus = 0L
         var lastControls = 0L
+        var lastOrientation = 0L
         while (currentCoroutineContextActive()) {
             val now = System.currentTimeMillis()
             if (statusDirty || now - lastStatus > 3000) {
@@ -184,7 +228,14 @@ class Remote(private val engine: SyncEngine) {
             } else if (changed.isNotEmpty()) {
                 val codes = changed.toList()
                 changed.removeAll(codes.toSet())
-                codes.forEach { code -> chosen.entries.firstOrNull { it.value == code }?.key?.let { c -> runCatching { describe(v, c) } } }
+                codes.forEach { code ->
+                    if (code == DPC_ORIENTATION) lastOrientation = 0L
+                    chosen.entries.firstOrNull { it.value == code }?.key?.let { c -> runCatching { describe(v, c) } }
+                }
+            }
+            if (orientationSupported && now - lastOrientation > 700) {
+                lastOrientation = now
+                runCatching { readOrientation(v) }
             }
             if (capturing) { delay(100); continue }
             val f = try {
@@ -208,24 +259,29 @@ class Remote(private val engine: SyncEngine) {
             if (f.jpegOffset < 0 || !show(f)) {
                 if (++unreadable == 10) {
                     LogBook.w("remote", "连续 10 帧无法解码，取景格式未识别")
-                    _state.update { it.copy(message = "无法识别相机的取景画面（已记入日志，请上传日志）") }
+                    _state.update { it.copy(problem = "看不懂相机发来的取景画面（已记入日志，请在“日志”页上传）") }
                 }
                 delay(200)
                 continue
             }
+            if (unreadable >= 10) _state.update { it.copy(problem = null) }
             unreadable = 0
             delay(25) // leave room for focus, release and the sync helpers on the same link
         }
     }
 
+    private fun turn(): Int = Turn.normalize((autoTurn ?: 0) + 90 * manualTurns)
+
     /** Shows a decodable frame; false when the JPEG does not decode. */
     private fun show(f: LiveView.Frame): Boolean {
-        val bmp = BitmapFactory.decodeByteArray(f.data, f.jpegOffset, f.data.size - f.jpegOffset) ?: return false
+        val raw = BitmapFactory.decodeByteArray(f.data, f.jpegOffset, f.data.size - f.jpegOffset) ?: return false
         last = f
+        val t = turn()
+        val bmp = if (t == 0) raw else Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, Matrix().apply { postRotate(t.toFloat()) }, true)
         val box = f.af?.let { (cx, cy, w, h) ->
-            RectF((cx - w / 2f) / f.wholeW, (cy - h / 2f) / f.wholeH, (cx + w / 2f) / f.wholeW, (cy + h / 2f) / f.wholeH)
+            Turn.box(t, Box((cx - w / 2f) / f.wholeW, (cy - h / 2f) / f.wholeH, (cx + w / 2f) / f.wholeW, (cy + h / 2f) / f.wholeH))
         }
-        _state.update { st ->
+        _view.update { st ->
             st.copy(
                 frame = bmp,
                 afBox = box ?: st.afBox,
@@ -234,29 +290,60 @@ class Remote(private val engine: SyncEngine) {
                 },
             )
         }
+        if (_state.value.turn != t) _state.update { it.copy(turn = t) }
         return true
     }
 
-    /** Tap at ([nx], [ny]) as fractions of the picture. */
+    private fun readOrientation(v: LiveView) {
+        val raw = v.prop(DPC_ORIENTATION, 1)?.toInt()
+        if (raw == null) {
+            if (orientationRaw == null) {
+                orientationSupported = false
+                autoTurn = null
+                LogBook.i("remote", "相机不报告机身方向（0xD10E），竖拍时请用旋转按钮")
+            }
+            return
+        }
+        if (raw != orientationRaw) {
+            LogBook.i("remote", "机身方向 0xD10E = $raw")
+            orientationRaw = raw
+            autoTurn = Turn.fromNikon(raw)
+            manualTurns = 0
+        }
+    }
+
+    /** Turns the shown picture a quarter turn clockwise (when the automatic turn is wrong). */
+    fun rotate() {
+        manualTurns = (manualTurns + 1) % 4
+        LogBook.i("remote", "手动旋转取景，方向值 $orientationRaw，现在 ${turn()}°")
+        _view.update { it.copy(afBox = null) }
+        _state.update { it.copy(turn = turn()) }
+    }
+
+    /** Tap at ([nx], [ny]) as fractions of the shown picture. */
     fun focus(nx: Float, ny: Float) {
         val v = lv ?: return
-        if (_state.value.focus == Focus.BUSY || _state.value.shooting) return
+        if (_view.value.focus == Focus.BUSY || _state.value.shooting) return
         val f = last
         // Without a readable header, assume the sensor's 3:2 (Z6III: 6048 x 4032).
         val w = f?.wholeW?.takeIf { it > 0 } ?: 6048
         val h = f?.wholeH?.takeIf { it > 0 } ?: (w * 2 / 3)
-        val x = (nx.coerceIn(0f, 1f) * w).toInt()
-        val y = (ny.coerceIn(0f, 1f) * h).toInt()
-        val half = 0.06f
-        _state.update { it.copy(focus = Focus.BUSY, afBox = RectF(nx - half, ny - half * w / h, nx + half, ny + half * w / h), message = null) }
+        val t = turn()
+        val (cx, cy) = Turn.toCamera(t, nx.coerceIn(0f, 1f), ny.coerceIn(0f, 1f))
+        val x = (cx * w).toInt()
+        val y = (cy * h).toInt()
+        // A box of 12 % of the picture's long side, square on screen.
+        val (vw, vh) = if (t == 90 || t == 270) h to w else w to h
+        val hx = 0.06f * maxOf(vw, vh) / vw
+        val hy = 0.06f * maxOf(vw, vh) / vh
+        _view.update { it.copy(focus = Focus.BUSY, afBox = Box(nx - hx, ny - hy, nx + hx, ny + hy), focusTap = it.focusTap + 1) }
         scope.launch {
             val r = runCatching { v.focusAt(x, y) }
             r.exceptionOrNull()?.let { LogBook.w("remote", "点击对焦失败", it) }
-            _state.update {
-                it.copy(
-                    focus = if (r.getOrNull() == true) Focus.OK else Focus.FAILED,
-                    message = r.exceptionOrNull()?.message,
-                )
+            _view.update { it.copy(focus = if (r.getOrNull() == true) Focus.OK else Focus.FAILED) }
+            when {
+                r.exceptionOrNull() != null -> notify(r.exceptionOrNull()?.message)
+                r.getOrNull() == false -> notify("没对上焦，换个有明暗细节的地方再点一下")
             }
         }
     }
@@ -265,16 +352,14 @@ class Remote(private val engine: SyncEngine) {
 
     private fun readStatus(v: LiveView) {
         val mode = v.prop(Control.DPC_MODE, 2)?.toInt()
-        val items = buildList {
-            mode?.let { add(Control.modeName(it)) }
-            v.prop(0x5001, 1)?.let { add("电量 $it%") }
-            v.prop(0xD1F1, 4)?.let { add("剩 $it 张") }
-        }
+        val battery = v.prop(0x5001, 1)?.toInt()
+        val left = v.prop(0xD1F1, 4)
         val old = _state.value.mode
         _state.update { st ->
             st.copy(
-                status = items,
                 mode = mode,
+                battery = battery,
+                shotsLeft = left,
                 controls = st.controls.mapValues { (c, s) -> s.copy(enabled = s.desc.writable && c.allowedIn(mode)) },
             )
         }
@@ -286,13 +371,22 @@ class Remote(private val engine: SyncEngine) {
         if (!probed) {
             probed = true
             val listed = engine.liveSession?.info?.props.orEmpty()
-            LogBook.d("remote", "相机列出 ${listed.size} 个属性：" + listed.sorted().joinToString(" ") { "%04X".format(it) })
+            val vendor = runCatching { v.vendorCodes() }.getOrDefault(emptyList())
+            LogBook.d("remote", "DeviceInfo 列出 ${listed.size} 个属性：" + listed.sorted().joinToString(" ") { "%04X".format(it) })
+            LogBook.d("remote", "GetVendorCodes 列出 ${vendor.size} 个属性：" + vendor.sorted().joinToString(" ") { "%04X".format(it) })
+            // The lists are for the log only: the Z6III lists its 0xDxxx properties in neither.
             for (c in Control.entries) {
                 for (code in c.codes) {
-                    if (listed.isNotEmpty() && code !in listed) continue
-                    val d = v.desc(code) ?: continue
+                    val d = v.desc(code)
+                    if (d == null) {
+                        LogBook.d("remote", "属性 ${c.label} 0x%04X：相机不描述（${v.lastDescResult}）".format(code))
+                        continue
+                    }
                     // Two codes are guessed for auto ISO; take only an on/off value.
-                    if (c == Control.AUTO_ISO && (d.type !in 1..2 || !(d.values + d.current).all { it in 0..1 })) continue
+                    if (c == Control.AUTO_ISO && (d.type !in 1..2 || !(d.values + d.current).all { it in 0..1 })) {
+                        LogBook.d("remote", "属性 ${c.label} 0x%04X：不是开关值（类型 %d，当前 %d，%s）".format(code, d.type, d.current, d.values))
+                        continue
+                    }
                     chosen[c] = code
                     LogBook.i(
                         "remote",
@@ -303,7 +397,7 @@ class Remote(private val engine: SyncEngine) {
                     break
                 }
             }
-            if (chosen.isEmpty()) LogBook.w("remote", "相机未提供可读的拍摄参数（列出 ${listed.size} 个属性）")
+            if (chosen.isEmpty()) LogBook.w("remote", "相机未提供可读的拍摄参数")
         }
         Control.entries.forEach { describe(v, it) }
     }
@@ -317,39 +411,96 @@ class Remote(private val engine: SyncEngine) {
         }
     }
 
+    /** Explains why [c] cannot be changed; null when it can. */
+    fun lockedReason(c: Control): String? {
+        val st = _state.value
+        val s = st.controls[c] ?: return null
+        if (s.enabled) return null
+        return if (!s.desc.writable) "这台相机不允许遥控修改${c.label}" else c.lockedReason(st.mode) ?: "相机现在不允许修改${c.label}"
+    }
+
     /** Sets [c] to [value]; quick successive taps collapse into the last one. */
     fun set(c: Control, value: Long) {
-        val v = lv ?: return
+        lockedReason(c)?.let { notify(it); return }
         val s = _state.value.controls[c] ?: return
-        if (!s.enabled) {
-            val mode = _state.value.mode
-            _state.update {
-                it.copy(
-                    message = if (!s.desc.writable) "相机不允许遥控修改${c.label}"
-                    else "${mode?.let { m -> Control.modeName(m) } ?: "当前"} 档不能修改${c.label}，请转动相机的模式拨盘",
-                )
-            }
-            return
-        }
         if (value == s.desc.current) return
-        latest[c] = value
-        _state.update {
-            it.copy(controls = it.controls + (c to s.copy(desc = s.desc.copy(current = value))), message = null)
+        apply(listOf(c to value))
+    }
+
+    /** Picks an ISO value, or auto ISO when [value] is null. */
+    fun pickIso(value: Long?) {
+        lockedReason(Control.ISO)?.let { notify(it); return }
+        val st = _state.value
+        val iso = st.controls[Control.ISO] ?: return
+        val auto = st.controls[Control.AUTO_ISO]
+        val changes = ArrayList<Pair<Control, Long>>()
+        if (value == null) {
+            if (auto == null) { notify("这台相机不支持遥控打开自动 ISO"); return }
+            if (!st.autoIso) changes += Control.AUTO_ISO to 1L
+        } else {
+            if (auto != null && st.autoIso) changes += Control.AUTO_ISO to 0L
+            if (iso.desc.current != value) changes += Control.ISO to value
+        }
+        if (changes.isNotEmpty()) apply(changes)
+    }
+
+    /** Long press: brightness back to ±0, white balance to auto, ISO to auto. */
+    fun reset(c: Control) {
+        val st = _state.value
+        when (c) {
+            Control.ISO -> {
+                if (st.controls[Control.AUTO_ISO] == null) { notify("这台相机不支持遥控打开自动 ISO"); return }
+                if (st.autoIso) { notify("ISO 已经是自动"); return }
+                lockedReason(c)?.let { notify(it); return }
+                apply(listOf(Control.AUTO_ISO to 1L), done = "ISO 已恢复自动")
+            }
+            Control.EV, Control.WB -> {
+                val s = st.controls[c] ?: return
+                lockedReason(c)?.let { notify(it); return }
+                val target = c.resetValue(s.desc.values) ?: run { notify("相机没有自动白平衡可选"); return }
+                val name = c.format(s.code, target)
+                if (target == s.desc.current) { notify("${c.label}已经是 $name"); return }
+                apply(listOf(c to target), done = "${c.label}已恢复 $name")
+            }
+            else -> Unit
+        }
+    }
+
+    private fun apply(changes: List<Pair<Control, Long>>, done: String? = null) {
+        val v = lv ?: return
+        changes.forEach { (c, x) -> latest[c] = x }
+        _state.update { st ->
+            st.copy(
+                notice = null,
+                controls = st.controls + changes.mapNotNull { (c, x) ->
+                    st.controls[c]?.let { s -> c to s.copy(desc = s.desc.copy(current = x)) }
+                },
+            )
         }
         scope.launch {
             setLock.withLock {
-                val x = latest[c] ?: return@withLock
-                val r = runCatching { v.set(s.desc, x) }
-                latest.remove(c, x)
-                val e = r.exceptionOrNull()
-                if (e == null) LogBook.i("remote", "${c.label} 0x%04X = %d".format(s.code, x))
-                else LogBook.w("remote", "${c.label} 0x%04X = %d 失败：${e.message}".format(s.code, x))
-                if (e != null) _state.update { it.copy(message = "${c.label}：${e.message}") }
-                runCatching {
-                    describe(v, c)
-                    // Auto ISO can change the ISO list; read it again too.
-                    if (c == Control.AUTO_ISO) describe(v, Control.ISO)
+                var failed = false
+                for ((c, _) in changes) {
+                    val x = latest[c] ?: continue
+                    val d = _state.value.controls[c]?.desc ?: continue
+                    val r = runCatching { v.set(d, x) }
+                    latest.remove(c, x)
+                    val e = r.exceptionOrNull()
+                    if (e == null) {
+                        LogBook.i("remote", "${c.label} 0x%04X = %d".format(d.code, x))
+                    } else {
+                        LogBook.w("remote", "${c.label} 0x%04X = %d 失败：${e.message}".format(d.code, x))
+                        notify("${c.label}没改成：${e.message}")
+                        failed = true
+                    }
+                    runCatching { describe(v, c) }
+                    if (failed) break
                 }
+                // Auto ISO can change the ISO list; read it again too.
+                if (changes.any { it.first == Control.AUTO_ISO }) runCatching { describe(v, Control.ISO) }
+                // After a refusal, show the camera's values again for what was not sent.
+                if (failed) changes.forEach { (c, x) -> if (latest.remove(c, x)) runCatching { describe(v, c) } }
+                if (!failed && done != null) notify(done)
             }
         }
     }
@@ -365,16 +516,20 @@ class Remote(private val engine: SyncEngine) {
         if (st.countdown != null) {
             timerJob?.cancel()
             timerJob = null
-            _state.update { it.copy(countdown = null, message = "已取消定时") }
+            _state.update { it.copy(countdown = null) }
+            notify("已取消定时")
             return
         }
         if (lv == null || st.shooting) return
         // Mark the state now, so a quick second tap cancels instead of starting another job.
-        _state.update { if (seconds > 0) it.copy(countdown = seconds, message = null) else it.copy(shooting = true, message = null) }
+        _state.update {
+            if (seconds > 0) it.copy(countdown = seconds, countdownTotal = seconds, notice = null)
+            else it.copy(shooting = true, notice = null)
+        }
         timerJob = scope.launch {
             try {
                 for (left in seconds downTo 1) {
-                    _state.update { it.copy(countdown = left, message = null) }
+                    _state.update { it.copy(countdown = left) }
                     delay(1000)
                 }
             } finally {
@@ -389,7 +544,7 @@ class Remote(private val engine: SyncEngine) {
             _state.update { it.copy(shooting = false) }
             return
         }
-        _state.update { it.copy(shooting = true, message = null) }
+        _state.update { it.copy(shooting = true) }
         capturing = true
         val r = try {
             runCatching { v.capture() }
@@ -401,10 +556,10 @@ class Remote(private val engine: SyncEngine) {
         _state.update {
             it.copy(
                 shooting = false,
-                message = r.exceptionOrNull()?.message,
                 lastShot = if (r.isSuccess) "已拍摄 " + SimpleDateFormat("HH:mm:ss", Locale.US).format(Date()) else it.lastShot,
             )
         }
+        r.exceptionOrNull()?.let { notify(it.message) }
         statusDirty = true
     }
 
@@ -422,6 +577,7 @@ class Remote(private val engine: SyncEngine) {
 
     private companion object {
         const val EC_CAPTURE_COMPLETE_SDRAM = 0xC102
+        const val DPC_ORIENTATION = 0xD10E
         val STATUS = setOf(0x5001, 0xD1F1)
     }
 }
