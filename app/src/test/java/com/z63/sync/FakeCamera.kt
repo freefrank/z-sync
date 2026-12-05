@@ -66,6 +66,8 @@ class FakeCamera(
     ))
     /** Exposure program (0x500E): shutter speed is refused outside S and M. */
     @Volatile var mode = 1
+    /** Nikon CameraOrientation (0xD10E, UINT8): 0 level, 1 and 2 portrait, 3 upside down. */
+    @Volatile var orientation = 0
     val sets = CopyOnWriteArrayList<Pair<Int, Long>>()
 
     private fun encode(type: Int, v: Long): ByteArray = when (type) {
@@ -263,7 +265,11 @@ class FakeCamera(
             }
             Ptp.OC_GET_DEVICE_PROP_VALUE -> {
                 val v = descs[p[0]]?.let { encode(it.type, it.cur) }
-                    ?: if (p[0] == 0x500E) PtpWriter().u16(mode).toByteArray() else props[p[0]]
+                    ?: when (p[0]) {
+                        0x500E -> PtpWriter().u16(mode).toByteArray()
+                        0xD10E -> byteArrayOf(orientation.toByte())
+                        else -> props[p[0]]
+                    }
                     ?: run { respond(out, tid, 0x200A); return }
                 data(s, out, tid, v); respond(out, tid, ok)
             }
@@ -285,6 +291,13 @@ class FakeCamera(
                         emitEvent(0x4006, p[0])
                     }
                 }
+            }
+            0x9439 -> {
+                // GetVendorCodes(0xD): the vendor properties, which DeviceInfo leaves out.
+                val codes = (descs.keys + props.keys + 0xD10E).filter { it >= 0xD000 }.distinct()
+                val w = PtpWriter().u32(codes.size)
+                codes.forEach { w.u32(it) }
+                data(s, out, tid, w.toByteArray()); respond(out, tid, ok)
             }
             Ptp.OC_NIKON_PAIRING_SUBMIT -> {
                 if (p.firstOrNull() == Ptp.RC_OK) paired = true
@@ -310,12 +323,13 @@ class FakeCamera(
             listOf(0x1001, 0x1002, 0x1003, Ptp.OC_NIKON_PAIRING_START, Ptp.OC_NIKON_PAIRING_SUBMIT)
         } else {
             listOf(0x1001, 0x1002, 0x1003, 0x1004, 0x1007, 0x1008, 0x100A, 0x101B, 0x90C7, 0x9201, 0x9203, 0x9431) +
-                (if (remote) listOf(0x1014, 0x1015, 0x1016, 0x90C1, 0x90C8, 0x9202, 0x9205, 0x9206, 0x9207) else emptyList())
+                (if (remote) listOf(0x1014, 0x1015, 0x1016, 0x90C1, 0x90C8, 0x9202, 0x9205, 0x9206, 0x9207, 0x9439) else emptyList())
         }
         val w = PtpWriter().u16(100).u32(0x0A).u16(100).str("microsoft.com: 1.0").u16(0)
         w.u32(ops.size); ops.forEach { w.u16(it) }
         w.u32(1).u16(Ptp.EC_OBJECT_ADDED)
-        val listed = if (remote) (descs.keys + props.keys + 0x500E).toList() else emptyList()
+        // Like the Z6III: only standard properties here; vendor ones come from 0x9439.
+        val listed = if (remote) (descs.keys + props.keys + 0x500E).filter { it < 0xD000 }.distinct() else emptyList()
         w.u32(listed.size); listed.forEach { w.u16(it) }
         w.u32(0); w.u32(0)
         w.str("Nikon Corporation").str("Z 6_3").str("V1.10").str("3000123")

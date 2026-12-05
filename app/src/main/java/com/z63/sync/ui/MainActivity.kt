@@ -22,19 +22,25 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Subject
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import com.z63.sync.App
 import com.z63.sync.sync.SyncService
 
@@ -104,9 +110,28 @@ private fun Root(act: MainActivity) {
     LaunchedEffect(Unit) { com.z63.sync.update.Updater.check(manual = false) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val app = App.instance
+    // The remote tab is a dark viewfinder: dark bars and light status icons there.
+    val dark = tab == 4
+    val systemDark = isSystemInDarkTheme()
+    SideEffect {
+        WindowCompat.getInsetsController(act.window, act.window.decorView).apply {
+            isAppearanceLightStatusBars = !dark && !systemDark
+            isAppearanceLightNavigationBars = !dark && !systemDark
+        }
+    }
     Scaffold(
+        containerColor = if (dark) Color.Black else MaterialTheme.colorScheme.background,
         bottomBar = {
-            NavigationBar {
+            NavigationBar(
+                containerColor = if (dark) Color(0xFF0E0E0E) else MaterialTheme.colorScheme.surfaceContainer,
+            ) {
+                val itemColors = if (dark) {
+                    NavigationBarItemDefaults.colors(
+                        selectedIconColor = Color.Black, selectedTextColor = Color(0xFFFFD400),
+                        indicatorColor = Color(0xFFFFD400),
+                        unselectedIconColor = Color(0xFF9A9A9A), unselectedTextColor = Color(0xFF9A9A9A),
+                    )
+                } else NavigationBarItemDefaults.colors()
                 listOf(
                     Triple("同步", Icons.Default.Sync, 0),
                     Triple("相机", Icons.Default.CameraAlt, 1),
@@ -117,6 +142,7 @@ private fun Root(act: MainActivity) {
                     NavigationBarItem(
                         selected = tab == i, onClick = { tab = i },
                         icon = { Icon(icon, null) }, label = { Text(label) },
+                        colors = itemColors,
                     )
                 }
             }
@@ -128,7 +154,7 @@ private fun Root(act: MainActivity) {
                     0 -> SyncScreen(act, app)
                     1 -> CameraScreen(app)
                     2 -> SettingsScreen(act, app)
-                    4 -> RemoteScreen(app)
+                    4 -> RemoteScreen(app) { tab = 0 }
                     else -> LogScreen(act)
                 }
             }

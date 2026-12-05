@@ -62,7 +62,7 @@ const val PICK_PENDING = "pending"
 enum class BtImageSize { PREVIEW, ORIGINAL }
 
 /** Composition guide over the remote tab's live view. */
-enum class GridStyle(val label: String) { NONE("关"), THIRDS("三分线"), GOLDEN("黄金比例") }
+enum class GridStyle(val label: String) { NONE("关"), THIRDS("三分线"), SPIRAL("黄金螺旋") }
 
 /** Which photos a sync run should consider. */
 enum class SyncScope { NEW_ONLY, ALL }
@@ -104,6 +104,8 @@ data class AppSettings(
     val btBackground: Boolean = false,
     val btSize: BtImageSize = BtImageSize.PREVIEW,
     val remoteGrid: GridStyle = GridStyle.NONE,
+    /** Corner the golden spiral winds into, an index of Guides.CORNERS. */
+    val remoteSpiral: Int = 0,
     /** Self-timer of the remote tab's shutter button, in seconds (0 = off). */
     val remoteTimer: Int = 0,
 )
@@ -136,6 +138,7 @@ class SettingsRepo(private val ctx: Context) {
         val btSize = stringPreferencesKey("bt_size")
         val remoteGrid = stringPreferencesKey("remote_grid")
         val remoteTimer = intPreferencesKey("remote_timer")
+        val remoteSpiral = intPreferencesKey("remote_spiral")
     }
 
     val flow: Flow<AppSettings> = ctx.store.data.map { parse(it) }
@@ -172,7 +175,11 @@ class SettingsRepo(private val ctx: Context) {
             logAutoUpload = p[K.logAuto] ?: d.logAutoUpload,
             btBackground = p[K.btBackground] ?: d.btBackground,
             btSize = p[K.btSize]?.let { runCatching { BtImageSize.valueOf(it) }.getOrNull() } ?: d.btSize,
-            remoteGrid = p[K.remoteGrid]?.let { runCatching { GridStyle.valueOf(it) }.getOrNull() } ?: d.remoteGrid,
+            remoteGrid = p[K.remoteGrid]?.let {
+                // 0.6.0 had a golden-ratio grid; the spiral replaces it.
+                if (it == "GOLDEN") GridStyle.SPIRAL else runCatching { GridStyle.valueOf(it) }.getOrNull()
+            } ?: d.remoteGrid,
+            remoteSpiral = (p[K.remoteSpiral] ?: d.remoteSpiral).mod(4),
             remoteTimer = (p[K.remoteTimer] ?: d.remoteTimer).coerceIn(0, 30),
         )
     }
@@ -210,6 +217,7 @@ class SettingsRepo(private val ctx: Context) {
             p[K.btSize] = n.btSize.name
             p[K.remoteGrid] = n.remoteGrid.name
             p[K.remoteTimer] = n.remoteTimer.coerceIn(0, 30)
+            p[K.remoteSpiral] = n.remoteSpiral.mod(4)
         }
     }
 }

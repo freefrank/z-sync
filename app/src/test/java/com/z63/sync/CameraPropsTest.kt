@@ -85,8 +85,9 @@ class CameraPropsTest {
                 onEvent = { events += it }, onClosed = {}, attempts = 1, port = c.port)
         }
         assertTrue(0x5007 in s.info.props)
-        assertTrue(0xD100 in s.info.props)
+        assertFalse(0xD100 in s.info.props) // vendor properties are not listed, as on the Z6III
         val lv = LiveView(s.client, s.info.operations.toSet())
+        assertTrue(lv.vendorCodes().containsAll(listOf(0xD100, 0xD054, 0xD10E)))
         lv.start()
 
         val f = lv.desc(0x5007)!!

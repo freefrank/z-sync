@@ -71,7 +71,7 @@ enum class Control(val label: String, val codes: List<Int>) {
     APERTURE("光圈", listOf(0x5007)),
     ISO("ISO", listOf(0x500F)),
     AUTO_ISO("自动 ISO", listOf(0xD054, 0xD16A)),
-    EV("曝光补偿", listOf(0x5010)),
+    EV("亮度", listOf(0x5010)),
     WB("白平衡", listOf(0x5005)),
     FOCUS("对焦模式", listOf(0x500A));
 
@@ -95,6 +95,32 @@ enum class Control(val label: String, val codes: List<Int>) {
         WB -> WB_NAMES[v.toInt()] ?: "0x%X".format(v)
         FOCUS -> FOCUS_NAMES[v.toInt()] ?: "0x%X".format(v)
     }
+
+    /** One plain line shown under the value list. */
+    val hint: String
+        get() = when (this) {
+            EV -> "＋ 更亮，－ 更暗（曝光补偿）。长按可恢复 ±0"
+            ISO -> "数值越大画面越亮，但噪点越多。选“自动”让相机决定"
+            APERTURE -> "F 后面的数字越小，背景越虚、进光越多"
+            SHUTTER -> "越快越能定格动作；越慢越亮，但手抖容易糊"
+            WB -> "画面偏黄或偏蓝时换一个试试，平时用“自动”。长按可恢复自动"
+            AUTO_ISO, FOCUS -> ""
+        }
+
+    /**
+     * What a long press returns to: the value nearest ±0 for brightness, auto for white balance.
+     * Null when there is nothing to return to (ISO goes back to auto ISO instead).
+     */
+    fun resetValue(values: List<Long>): Long? = when (this) {
+        EV -> values.minByOrNull { Math.abs(it) } ?: 0L
+        WB -> listOf(2L, 0x8016L).firstOrNull { it in values }
+        else -> null
+    }
+
+    /** Why this cannot be changed in exposure program [mode], for a locked tile. */
+    fun lockedReason(mode: Int?): String? =
+        if (allowedIn(mode) || mode == null) null
+        else "相机在 ${modeName(mode)} 档，${label}由相机自动决定"
 
     /**
      * False when exposure program [mode] (0x500E) is known to fix this: shutter speed in P, A and

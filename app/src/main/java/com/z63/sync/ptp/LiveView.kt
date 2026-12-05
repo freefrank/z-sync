@@ -170,6 +170,17 @@ class LiveView(private val client: PtpIpClient, private val ops: Set<Int>) {
         return v
     }
 
+    /**
+     * Nikon vendor property codes from GetVendorCodes (0x9439, 0xD). Newer bodies list their
+     * 0xDxxx properties only here, not in DeviceInfo; empty when the camera does not answer.
+     */
+    fun vendorCodes(): List<Int> {
+        if (OC_VENDOR_CODES !in ops) return emptyList()
+        val (r, d) = client.transact(OC_VENDOR_CODES, intArrayOf(0xD))
+        if (!r.ok() || d == null || d.size < 4) return emptyList()
+        return runCatching { PtpReader(d).u32Array().toList() }.getOrDefault(emptyList())
+    }
+
     /** GetDevicePropDesc, or null when the camera refuses it or the property is not a number. */
     fun desc(code: Int): PropDesc? {
         val (r, d) = client.transact(Ptp.OC_GET_DEVICE_PROP_DESC, intArrayOf(code))
@@ -220,6 +231,7 @@ class LiveView(private val client: PtpIpClient, private val ops: Set<Int>) {
         const val OC_CAPTURE_MEDIA = 0x9207
         const val OC_IMAGE_EX = 0x9428
         const val OC_APP_MODE = 0x9435
+        const val OC_VENDOR_CODES = 0x9439
         const val DPC_PROHIBIT = 0xD1A4
 
         const val RC_PARAMETER_NOT_SUPPORTED = 0x2006
