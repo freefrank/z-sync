@@ -51,6 +51,50 @@ class FakeCamera(
         0xD1F1 to PtpWriter().u32(1234).toByteArray(),
     )
 
+    /** A property GetDevicePropDesc describes: PTP [type], enumeration [values], current value [cur]. */
+    class Prop(val type: Int, val values: List<Long>, @Volatile var cur: Long, val writable: Boolean = true)
+
+    /** Shooting settings with enumerations; served by 0x1014, 0x1015 and 0x1016. */
+    val descs = java.util.concurrent.ConcurrentHashMap(mapOf(
+        0xD100 to Prop(6, listOf(0x10FA0L, 0x101F4L, 0x100FAL, 0x1007DL, 0x1003CL, 0x10001L), 0x100FAL),
+        0x5007 to Prop(4, listOf(180L, 280L, 400L, 560L, 800L, 1100L, 1600L), 280),
+        0x500F to Prop(4, listOf(100L, 200L, 400L, 800L, 1600L, 3200L, 6400L), 400),
+        0xD054 to Prop(2, listOf(0L, 1L), 0),
+        0x5010 to Prop(3, listOf(-1000L, -667L, -333L, 0L, 333L, 667L, 1000L), -333),
+        0x5005 to Prop(4, listOf(2L, 4L, 0x8010L, 0x8011L, 6L, 5L, 7L), 2),
+        0x500A to Prop(4, listOf(0x8010L, 0x8011L, 1L), 0x8010, writable = false),
+    ))
+    /** Exposure program (0x500E): shutter speed is refused outside S and M. */
+    @Volatile var mode = 1
+    val sets = CopyOnWriteArrayList<Pair<Int, Long>>()
+
+    private fun encode(type: Int, v: Long): ByteArray = when (type) {
+        1, 2 -> byteArrayOf(v.toByte())
+        3, 4 -> PtpWriter().u16(v.toInt()).toByteArray()
+        else -> PtpWriter().u32(v.toInt()).toByteArray()
+    }
+
+    private fun decode(type: Int, d: ByteArray): Long {
+        val r = PtpReader(d)
+        return when (type) {
+            1 -> r.u8().toByte().toLong(); 2 -> r.u8().toLong()
+            3 -> r.u16().toShort().toLong(); 4 -> r.u16().toLong()
+            else -> r.u32L()
+        }
+    }
+
+    private fun descBytes(code: Int, p: Prop): ByteArray {
+        val w = PtpWriter().u16(code).u16(p.type).u8(if (p.writable) 1 else 0)
+            .bytes(encode(p.type, p.values.first())).bytes(encode(p.type, p.cur)).u8(2).u16(p.values.size)
+        p.values.forEach { w.bytes(encode(p.type, it)) }
+        return w.toByteArray()
+    }
+
+    fun emitEvent(code: Int, param: Int) {
+        val p = PtpWriter().u16(code).u32(0).u32(param).toByteArray()
+        eventOuts.forEach { o -> runCatching { synchronized(o) { send(o, Ptp.PKT_EVENT, p) } } }
+    }
+
     class Obj(val name: String, val data: ByteArray, val captured: String = "20261128T101500", val format: Int = 0x3000, val parent: Int = 0)
 
     private val server = ServerSocket(listenPort)
@@ -218,8 +262,29 @@ class FakeCamera(
                 emitObjectAdded(h)
             }
             Ptp.OC_GET_DEVICE_PROP_VALUE -> {
-                val v = props[p[0]] ?: run { respond(out, tid, 0x200A); return }
+                val v = descs[p[0]]?.let { encode(it.type, it.cur) }
+                    ?: if (p[0] == 0x500E) PtpWriter().u16(mode).toByteArray() else props[p[0]]
+                    ?: run { respond(out, tid, 0x200A); return }
                 data(s, out, tid, v); respond(out, tid, ok)
+            }
+            Ptp.OC_GET_DEVICE_PROP_DESC -> {
+                val d = descs[p[0]] ?: run { respond(out, tid, 0x200A); return }
+                data(s, out, tid, descBytes(p[0], d)); respond(out, tid, ok)
+            }
+            Ptp.OC_SET_DEVICE_PROP_VALUE -> {
+                val d = descs[p[0]] ?: run { respond(out, tid, 0x200A); return }
+                val v = decode(d.type, dataOut ?: ByteArray(0))
+                when {
+                    !d.writable -> respond(out, tid, Ptp.RC_ACCESS_DENIED)
+                    p[0] == 0xD100 && mode != 1 && mode != 4 -> respond(out, tid, 0xA004)
+                    v !in d.values -> respond(out, tid, 0x201C)
+                    else -> {
+                        d.cur = v
+                        sets += p[0] to v
+                        respond(out, tid, ok)
+                        emitEvent(0x4006, p[0])
+                    }
+                }
             }
             Ptp.OC_NIKON_PAIRING_SUBMIT -> {
                 if (p.firstOrNull() == Ptp.RC_OK) paired = true
@@ -245,12 +310,14 @@ class FakeCamera(
             listOf(0x1001, 0x1002, 0x1003, Ptp.OC_NIKON_PAIRING_START, Ptp.OC_NIKON_PAIRING_SUBMIT)
         } else {
             listOf(0x1001, 0x1002, 0x1003, 0x1004, 0x1007, 0x1008, 0x100A, 0x101B, 0x90C7, 0x9201, 0x9203, 0x9431) +
-                (if (remote) listOf(0x1015, 0x90C1, 0x90C8, 0x9202, 0x9205, 0x9206, 0x9207) else emptyList())
+                (if (remote) listOf(0x1014, 0x1015, 0x1016, 0x90C1, 0x90C8, 0x9202, 0x9205, 0x9206, 0x9207) else emptyList())
         }
         val w = PtpWriter().u16(100).u32(0x0A).u16(100).str("microsoft.com: 1.0").u16(0)
         w.u32(ops.size); ops.forEach { w.u16(it) }
         w.u32(1).u16(Ptp.EC_OBJECT_ADDED)
-        w.u32(0); w.u32(0); w.u32(0)
+        val listed = if (remote) (descs.keys + props.keys + 0x500E).toList() else emptyList()
+        w.u32(listed.size); listed.forEach { w.u16(it) }
+        w.u32(0); w.u32(0)
         w.str("Nikon Corporation").str("Z 6_3").str("V1.10").str("3000123")
         return w.toByteArray()
     }
