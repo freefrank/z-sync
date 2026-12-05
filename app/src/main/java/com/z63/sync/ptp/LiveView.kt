@@ -184,9 +184,14 @@ class LiveView(private val client: PtpIpClient, private val ops: Set<Int>) {
     /** GetDevicePropDesc, or null when the camera refuses it or the property is not a number. */
     fun desc(code: Int): PropDesc? {
         val (r, d) = client.transact(Ptp.OC_GET_DEVICE_PROP_DESC, intArrayOf(code))
+        lastDescResult = if (!r.ok()) "响应 0x%04X".format(r.code) else if (d == null) "无数据" else "无法解析"
         if (!r.ok() || d == null) return null
         return runCatching { PropDesc.parse(d) }.getOrNull()?.takeIf { it.code == code }
     }
+
+    /** Why the last [desc] returned null, for the log. */
+    @Volatile var lastDescResult = ""
+        private set
 
     /** SetDevicePropValue with the size [d] declares; retries briefly while the camera is busy. */
     fun set(d: PropDesc, value: Long) {

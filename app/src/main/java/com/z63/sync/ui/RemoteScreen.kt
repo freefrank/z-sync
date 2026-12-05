@@ -11,14 +11,14 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkHorizontally
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -195,25 +195,28 @@ fun RemoteScreen(app: App, onConnect: () -> Unit) {
             CountdownNumber(st.countdown)
             var lastNotice by remember { mutableStateOf("") }
             st.notice?.text?.let { lastNotice = it }
+            // The value list floats over the bottom of the picture, so the picture never jumps.
+            var lastShown by remember { mutableStateOf(Control.EV) }
+            shown?.let { lastShown = it }
+            androidx.compose.animation.AnimatedVisibility(
+                visible = shown != null,
+                modifier = Modifier.align(Alignment.BottomCenter),
+                enter = slideInVertically(spring(stiffness = Spring.StiffnessMediumLow)) { it } + fadeIn(),
+                exit = slideOutVertically(spring(stiffness = Spring.StiffnessMediumLow)) { it } + fadeOut(),
+            ) {
+                AnimatedContent(
+                    targetState = lastShown,
+                    transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(120)) },
+                    label = "strip",
+                ) { c -> ValueStrip(c, st, remote) }
+            }
+            val noticeLift by animateDpAsState(if (shown != null) 120.dp else 12.dp, tween(220), label = "noticeLift")
             androidx.compose.animation.AnimatedVisibility(
                 visible = st.notice != null,
-                modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp),
+                modifier = Modifier.align(Alignment.BottomCenter).padding(start = 12.dp, end = 12.dp, bottom = noticeLift),
                 enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { it / 2 },
                 exit = fadeOut(tween(250)),
             ) { Pill(lastNotice) }
-        }
-        var lastShown by remember { mutableStateOf(Control.EV) }
-        shown?.let { lastShown = it }
-        AnimatedVisibility(
-            visible = shown != null,
-            enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
-            exit = shrinkVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeOut(),
-        ) {
-            AnimatedContent(
-                targetState = lastShown,
-                transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(120)) },
-                label = "strip",
-            ) { c -> ValueStrip(c, st, remote) }
         }
         ControlRow(
             st, shown,
@@ -234,9 +237,12 @@ fun RemoteScreen(app: App, onConnect: () -> Unit) {
             Modifier.fillMaxWidth().height(116.dp).padding(horizontal = 20.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.weight(1f)) {
+            Column(Modifier.weight(1f)) {
+                if (!st.offline) st.shotsLeft?.let {
+                    Text("还能拍 $it 张", color = Color.White, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+                }
                 AnimatedContent(st.lastShot, label = "shot", transitionSpec = { fadeIn() togetherWith fadeOut() }) {
-                    Text(it ?: "", color = Dim, style = MaterialTheme.typography.bodySmall)
+                    Text(it ?: "", color = Dim, style = MaterialTheme.typography.bodySmall, maxLines = 1)
                 }
             }
             Shutter(
@@ -436,16 +442,15 @@ private fun TopBar(st: Remote.State, prefs: AppSettings, onGrid: (GridStyle) -> 
                     Text("$it%", color = Color.White, style = MaterialTheme.typography.bodyMedium)
                 }
             }
-            st.shotsLeft?.let { Text("可拍 $it", color = Dim, style = MaterialTheme.typography.bodyMedium, maxLines = 1) }
         }
-        if (st.live) BarButton(Icons.Default.ScreenRotation, null, onRotate)
+        if (st.live) BarButton(Icons.Default.ScreenRotation, "旋转", onRotate)
         AnimatedVisibility(prefs.remoteGrid == GridStyle.SPIRAL, enter = fadeIn() + expandHorizontally(), exit = fadeOut() + shrinkHorizontally()) {
-            BarButton(Icons.Default.Autorenew, Guides.CORNERS[prefs.remoteSpiral % 4], onCorner)
+            BarButton(Icons.Default.Autorenew, "螺旋" + Guides.CORNERS[prefs.remoteSpiral % 4], onCorner)
         }
         Box {
             BarButton(
                 if (prefs.remoteGrid == GridStyle.NONE) Icons.Default.GridOff else Icons.Default.GridOn,
-                if (prefs.remoteGrid == GridStyle.NONE) "构图线" else prefs.remoteGrid.label,
+                "构图线",
             ) { menu = true }
             DropdownMenu(menu, onDismissRequest = { menu = false }, containerColor = MenuBg) {
                 GridStyle.entries.forEach { g ->
@@ -542,7 +547,7 @@ private fun ValueStrip(c: Control, st: Remote.State, remote: Remote) {
         Control.EV, Control.WB -> c.resetValue(s.desc.values)?.let { it != s.desc.current } ?: false
         else -> false
     }
-    Column(Modifier.fillMaxWidth().background(Panel).padding(top = 8.dp, bottom = 6.dp)) {
+    Column(Modifier.fillMaxWidth().background(Panel.copy(alpha = 0.9f)).padding(top = 8.dp, bottom = 6.dp)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(c.hint, Modifier.weight(1f), color = Dim, style = MaterialTheme.typography.bodySmall)
             if (canReset) {

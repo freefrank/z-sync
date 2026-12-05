@@ -379,12 +379,12 @@ class Remote(private val engine: SyncEngine) {
                 for (code in c.codes) {
                     val d = v.desc(code)
                     if (d == null) {
-                        LogBook.d("remote", "属性 ${c.label} 0x%04X：相机不描述".format(code))
+                        LogBook.d("remote", "属性 ${c.label} 0x%04X：相机不描述（${v.lastDescResult}）".format(code))
                         continue
                     }
                     // Two codes are guessed for auto ISO; take only an on/off value.
                     if (c == Control.AUTO_ISO && (d.type !in 1..2 || !(d.values + d.current).all { it in 0..1 })) {
-                        LogBook.d("remote", "属性 ${c.label} 0x%04X：不是开关值（类型 %d，%s）".format(code, d.type, d.values))
+                        LogBook.d("remote", "属性 ${c.label} 0x%04X：不是开关值（类型 %d，当前 %d，%s）".format(code, d.type, d.current, d.values))
                         continue
                     }
                     chosen[c] = code

@@ -72,11 +72,11 @@ Download the APK from [Releases](../../releases). Requires Android 10 (API 29) o
 ## Remote tab
 
 - Works over Wi-Fi once the Sync tab is connected to the camera. Live view runs only while the tab is open.
-- The top bar shows exposure mode, battery and shots remaining. When no camera is connected, the tab says so and 去连接相机 opens the Sync tab.
+- The top bar shows exposure mode and battery; shots remaining is next to the shutter button. When no camera is connected, the tab says so and 去连接相机 opens the Sync tab.
 - Below the picture: 亮度 (exposure compensation), ISO, aperture, shutter speed and white balance. Tap one to pick a value from the list the camera offers, with a one-line hint on what it does; the ISO list starts with 自动 (auto ISO). Long-press a setting to put it back: 亮度 to ±0, ISO and white balance to auto. Shutter speed cannot be changed in P and A, aperture not in P and S; a locked setting tells you why when tapped. Bulb and time are not offered. Turning a dial on the camera updates the values.
 - 定时 next to the shutter button sets a self-timer of 2, 3, 5 or 10 seconds. The countdown shows over the picture; press the shutter button again to cancel. Leaving the tab cancels it too.
 - 构图线 in the top bar draws rule-of-thirds lines or a golden spiral over the picture. With the spiral on, the button next to it moves the spiral's centre to another corner (右下, 左下, 左上, 右上). The choices are remembered.
-- When the camera is held upright, the picture turns upright too. The rotate button in the top bar turns it by hand if it comes out wrong.
+- The picture is turned to match the orientation the camera reports, so an upright camera gives an upright picture. 旋转 in the top bar turns it by hand if it comes out wrong.
 - Tap the picture to move the focus point there and focus. The box turns green when the camera reports focus and red when it does not.
 - The round button takes a picture on the camera's card, without refocusing. Live view comes back after the shot.
 - While the tab is open, no new downloads start, so live view gets the connection. Auto sync picks up the new shots after you leave the tab.

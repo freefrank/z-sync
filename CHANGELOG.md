@@ -5,12 +5,12 @@
 ### Added
 - 遥控 tab: long-press a setting to put it back (亮度 to ±0, ISO and white balance to auto); the ISO list starts with 自动.
 - 遥控 tab: golden spiral guide whose centre can be moved to any corner, replacing the golden-ratio grid.
-- 遥控 tab: live view turns upright when the camera is held upright, with a manual rotate button.
+- 遥控 tab: live view is turned by the orientation the camera reports (0xD10E), with a 旋转 button to turn it by hand.
 - 遥控 tab: plain-language hints for each setting, a reason when a setting is locked, and a 去连接相机 button when no camera is connected.
 
 ### Changed
-- 遥控 tab: dark layout with five settings (亮度, ISO, 光圈, 快门, 白平衡), animated value lists, focus box, countdown ring and shutter flash. Focus mode is no longer shown.
-- 遥控 tab: Nikon properties are found through GetVendorCodes, so settings the camera leaves out of DeviceInfo (such as auto ISO) are offered.
+- 遥控 tab: dark layout with five settings (亮度, ISO, 光圈, 快门, 白平衡); the value list floats over the picture. Animated value lists, focus box, countdown ring and shutter flash. Focus mode is no longer shown; shots remaining moved next to the shutter button.
+- 遥控 tab: each setting is asked for even when the camera leaves it out of DeviceInfo; the vendor property list (GetVendorCodes) and the camera's answer for each setting are logged.
 
 ## [0.6.0] - 2026-12-05
 
