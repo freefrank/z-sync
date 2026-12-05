@@ -26,6 +26,8 @@ jobs:
       - name: Version
         id: ver
         run: |
+          # The repo was recreated in Dec 2026 and run numbers restarted; 0.4.0 shipped as code 22.
+          echo "code=$((GITHUB_RUN_NUMBER + 100))" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             echo "name=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
@@ -49,7 +51,7 @@ jobs:
           ZSYNC_KEY_ALIAS: ${{ secrets.ZSYNC_KEY_ALIAS }}
           ZSYNC_KEY_PASSWORD: ${{ secrets.ZSYNC_KEY_PASSWORD }}
           ZSYNC_LOG_TOKEN: ${{ secrets.ZSYNC_LOG_TOKEN }}
-          VERSION_CODE: ${{ github.run_number }}
+          VERSION_CODE: ${{ steps.ver.outputs.code }}
           VERSION_NAME: ${{ steps.ver.outputs.name }}
         run: ./gradlew --no-daemon testDebugUnitTest assembleRelease
 

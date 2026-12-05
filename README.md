@@ -146,7 +146,7 @@ Release signing reads `ZSYNC_KEYSTORE`, `ZSYNC_KEYSTORE_PASSWORD`, `ZSYNC_KEY_AL
 
 CI (`.github/workflows/build.yml`) runs the unit tests and builds the APK on pushes to `main`, on pull requests and on tags. Pushing a `v*` tag also:
 
-- uses the tag as the version name, and the GitHub run number as the version code;
+- uses the tag as the version name, and the GitHub run number plus 100 as the version code;
 - creates a GitHub release with the APK only, using the matching entry in `CHANGELOG.md` as the release notes. The app updates from this release.
 
 ## Protocol sources

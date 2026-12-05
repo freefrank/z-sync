@@ -12,8 +12,9 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 gh release download "$tag" --repo "$repo" --pattern '*.apk' --dir "$dir"
 gh release view "$tag" --repo "$repo" --json body -q .body > "$dir/notes.md"
-# versionCode is the run number of the workflow run that built the tag.
-code=$(gh run list --repo "$repo" --branch "$tag" --workflow build.yml --limit 1 --json number -q '.[0].number')
+# versionCode is the run number of the workflow run that built the tag, plus 100 (see build.yml).
+run=$(gh run list --repo "$repo" --branch "$tag" --workflow build.yml --limit 1 --json number -q '.[0].number')
+code=$((run + 100))
 cd "$dir" # relative names: curl on Windows cannot read /tmp paths
 apk=$(ls *.apk)
 curl -fsS -X POST -H "Authorization: Bearer $token" \

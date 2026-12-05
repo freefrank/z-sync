@@ -146,7 +146,7 @@ Release 签名从环境变量 `ZSYNC_KEYSTORE`、`ZSYNC_KEYSTORE_PASSWORD`、`ZS
 
 CI（`.github/workflows/build.yml`）在推送到 `main`、提交 pull request 和推送标签时运行单元测试并构建 APK。推送 `v*` 标签还会：
 
-- 用标签作为版本名，用 GitHub 运行编号作为版本号；
+- 用标签作为版本名，用 GitHub 运行编号加 100 作为版本号；
 - 创建 GitHub Release，只附 APK，发布说明取自 `CHANGELOG.md` 中对应的条目。App 从这个 Release 更新。
 
 ## 协议来源

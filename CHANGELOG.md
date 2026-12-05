@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.5.0] - 2026-12-05
 
 ### Added
 - 遥控 tab: live view over Wi-Fi with exposure info, tap to focus, and a shutter button that shoots to the card. New downloads wait while the tab is open.
