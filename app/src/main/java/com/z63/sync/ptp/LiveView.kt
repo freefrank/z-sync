@@ -12,7 +12,10 @@ import java.io.IOException
  */
 class LiveView(private val client: PtpIpClient, private val ops: Set<Int>) {
 
-    /** One live view picture plus what its header says about focus. Coordinates are in [wholeW] x [wholeH]. */
+    /**
+     * One live view reply plus what its header says about focus. Coordinates are in [wholeW] x [wholeH].
+     * [jpegOffset] is -1 when no JPEG was found in the reply.
+     */
     class Frame(
         val data: ByteArray,
         val jpegOffset: Int,
@@ -30,14 +33,17 @@ class LiveView(private val client: PtpIpClient, private val ops: Set<Int>) {
 
     private var imageOp = if (OC_IMAGE in ops) OC_IMAGE else OC_IMAGE_EX
     private var appModeTried = false
+    private var appModeOn = false
 
     /** Starts live view and waits until the camera is ready. */
     fun start() {
         var r = client.transact(OC_START).first
-        if (r.code != Ptp.RC_OK && r.code != Ptp.RC_DEVICE_BUSY && !appModeTried && OC_APP_MODE in ops) {
+        if (r.code != Ptp.RC_OK && r.code != Ptp.RC_DEVICE_BUSY && r.code != RC_INVALID_STATUS &&
+            !appModeTried && OC_APP_MODE in ops
+        ) {
             // Gen-3 Z bodies over PTP/IP may want application mode first (OpenZCine).
             appModeTried = true
-            client.transact(OC_APP_MODE, intArrayOf(1))
+            appModeOn = client.transact(OC_APP_MODE, intArrayOf(1)).first.ok()
             Thread.sleep(400)
             r = client.transact(OC_START).first
         }
@@ -48,6 +54,10 @@ class LiveView(private val client: PtpIpClient, private val ops: Set<Int>) {
 
     fun stop() {
         if (OC_END in ops) client.transact(OC_END)
+        if (appModeOn) {
+            appModeOn = false
+            client.transact(OC_APP_MODE, intArrayOf(0))
+        }
     }
 
     private fun startError(code: Int): String {
@@ -81,7 +91,7 @@ class LiveView(private val client: PtpIpClient, private val ops: Set<Int>) {
         }
         if (r.code == Ptp.RC_DEVICE_BUSY) return null
         if (!r.ok()) throw Refused(r.code, "读取实时取景失败（${Ptp.opName(r.code)}）")
-        return d?.let { parse(it) }
+        return parse(d ?: ByteArray(0))
     }
 
     /**
@@ -225,10 +235,10 @@ class LiveView(private val client: PtpIpClient, private val ops: Set<Int>) {
             o >= 0 && o + 2 < d.size && d[o] == 0xFF.toByte() && d[o + 1] == 0xD8.toByte() && d[o + 2] == 0xFF.toByte()
 
         /** Splits a 0x9203 / 0x9428 reply into header fields and the JPEG. */
-        fun parse(d: ByteArray): Frame? {
+        fun parse(d: ByteArray): Frame {
             val at = intArrayOf(384, 1024, 128, 512, 0).firstOrNull { soi(d, it) }
                 ?: (0 until minOf(d.size - 2, 4096)).firstOrNull { soi(d, it) }
-                ?: return null
+                ?: return Frame(d, -1, 0, 0, null, 0)
             var wholeW = 0
             var wholeH = 0
             var af: IntArray? = null

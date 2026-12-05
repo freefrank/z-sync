@@ -70,17 +70,17 @@ class LiveViewTest {
             putShort(16, 6048); putShort(18, 3400); put(42, 2); put(44, 1)
             putShort(48, 500); putShort(50, 300); putShort(52, 1200); putShort(54, 900)
         }.array()
-        val f = LiveView.parse(h1024 + jpeg)!!
+        val f = LiveView.parse(h1024 + jpeg)
         assertEquals(1024, f.jpegOffset)
         assertEquals(6048, f.wholeW)
         assertArrayEquals(intArrayOf(1200, 900, 500, 300), f.af)
         assertEquals(2, f.focus)
 
-        val odd = LiveView.parse(ByteArray(200) + jpeg)!!
+        val odd = LiveView.parse(ByteArray(200) + jpeg)
         assertEquals(200, odd.jpegOffset)
         assertEquals(0, odd.wholeW)
         assertNull(odd.af)
-        assertNull(LiveView.parse(ByteArray(100)))
+        assertEquals(-1, LiveView.parse(ByteArray(100)).jpegOffset)
     }
 
     @Test fun shutterText() {

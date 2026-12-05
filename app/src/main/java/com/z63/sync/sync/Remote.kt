@@ -9,6 +9,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
@@ -47,31 +50,42 @@ class Remote(private val engine: SyncEngine) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var job: Job? = null
+    /** Orders start and stop, so a quick return to the tab waits for the old teardown. */
+    private val ctl = Mutex()
     @Volatile private var lv: LiveView? = null
     @Volatile private var last: LiveView.Frame? = null
     @Volatile private var exposureDirty = true
-    private var loggedHeader = false
+    /** Set during a release: the frame loop leaves the link to capture() until it returns. */
+    @Volatile private var capturing = false
+    private var loggedReply = false
+    private var unreadable = 0
 
     fun start() {
-        if (job?.isActive == true) return
-        engine.holdTransfers = true
-        engine.eventTap = ::onEvent
-        job = scope.launch { run() }
+        scope.launch {
+            ctl.withLock {
+                if (job?.isActive == true) return@withLock
+                engine.holdTransfers = true
+                engine.eventTap = ::onEvent
+                loggedReply = false
+                unreadable = 0
+                job = scope.launch { run() }
+            }
+        }
     }
 
     fun stop() {
-        val j = job ?: return
-        job = null
         scope.launch {
-            j.cancel()
-            j.join()
-            withContext(NonCancellable) {
-                lv?.let { v -> runCatching { v.stop() } }
+            ctl.withLock {
+                val j = job ?: return@withLock
+                job = null
+                j.cancelAndJoin()
+                val v = lv
                 lv = null
+                withContext(NonCancellable) { v?.let { runCatching { it.stop() } } }
+                engine.eventTap = null
+                engine.holdTransfers = false
+                _state.update { it.copy(live = false, connecting = false, frame = null, afBox = null, shooting = false) }
             }
-            engine.eventTap = null
-            engine.holdTransfers = false
-            _state.update { it.copy(live = false, connecting = false, frame = null, afBox = null) }
         }
     }
 
@@ -125,6 +139,7 @@ class Remote(private val engine: SyncEngine) {
                 val e = runCatching { v.exposure() }.getOrNull()
                 if (e != null) _state.update { it.copy(exposure = e) }
             }
+            if (capturing) { delay(100); continue }
             val f = try {
                 v.frame()
             } catch (e: LiveView.Refused) {
@@ -137,18 +152,28 @@ class Remote(private val engine: SyncEngine) {
                 throw e
             }
             if (f == null) { delay(60); continue }
-            show(f)
+            if (!loggedReply) {
+                loggedReply = true
+                val head = f.data.copyOfRange(0, minOf(f.data.size, if (f.jpegOffset > 0) minOf(f.jpegOffset, 96) else 96))
+                    .joinToString("") { "%02X".format(it) }
+                LogBook.i("remote", "取景回复 ${f.data.size} B，JPEG 偏移 ${f.jpegOffset}，全幅 ${f.wholeW}x${f.wholeH}，AF ${f.af?.joinToString()}，开头 $head")
+            }
+            if (f.jpegOffset < 0 || !show(f)) {
+                if (++unreadable == 10) {
+                    LogBook.w("remote", "连续 10 帧无法解码，取景格式未识别")
+                    _state.update { it.copy(message = "无法识别相机的取景画面（已记入日志，请上传日志）") }
+                }
+                delay(200)
+                continue
+            }
+            unreadable = 0
             delay(25) // leave room for focus, release and the sync helpers on the same link
         }
     }
 
-    private fun show(f: LiveView.Frame) {
-        if (!loggedHeader) {
-            loggedHeader = true
-            val head = f.data.copyOfRange(0, minOf(f.jpegOffset, 96)).joinToString("") { "%02X".format(it) }
-            LogBook.i("remote", "取景帧 ${f.data.size} B，JPEG 偏移 ${f.jpegOffset}，全幅 ${f.wholeW}x${f.wholeH}，AF ${f.af?.joinToString()}，头部 $head")
-        }
-        val bmp = BitmapFactory.decodeByteArray(f.data, f.jpegOffset, f.data.size - f.jpegOffset) ?: return
+    /** Shows a decodable frame; false when the JPEG does not decode. */
+    private fun show(f: LiveView.Frame): Boolean {
+        val bmp = BitmapFactory.decodeByteArray(f.data, f.jpegOffset, f.data.size - f.jpegOffset) ?: return false
         last = f
         val box = f.af?.let { (cx, cy, w, h) ->
             RectF((cx - w / 2f) / f.wholeW, (cy - h / 2f) / f.wholeH, (cx + w / 2f) / f.wholeW, (cy + h / 2f) / f.wholeH)
@@ -162,6 +187,7 @@ class Remote(private val engine: SyncEngine) {
                 },
             )
         }
+        return true
     }
 
     /** Tap at ([nx], [ny]) as fractions of the picture. */
@@ -192,8 +218,10 @@ class Remote(private val engine: SyncEngine) {
         val v = lv ?: return
         if (_state.value.shooting) return
         _state.update { it.copy(shooting = true, message = null) }
+        capturing = true
         scope.launch {
             val r = runCatching { v.capture() }
+            capturing = false
             r.exceptionOrNull()?.let { LogBook.w("remote", "遥控拍摄失败", it) }
             if (r.isSuccess) LogBook.i("remote", "已遥控拍摄")
             _state.update {
