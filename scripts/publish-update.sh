@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Publishes a GitHub release's APK to the in-app update service (server/log-worker).
-# CI does this on tags; use this when that step was blocked.
+# Publishes a GitHub release's APK to the update service on the log worker, which 0.4.0 checks.
+# Later versions update from GitHub releases directly.
 #   scripts/publish-update.sh v0.4.0
 # Needs gh, and publishToken in ~/.android/zsync-release.properties (or PUBLISH_TOKEN).
 set -euo pipefail

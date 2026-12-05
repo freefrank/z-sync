@@ -47,10 +47,11 @@ Download the APK from [Releases](../../releases). Requires Android 10 (API 29) o
 
 ### Updates
 
-- Settings → 版本 shows the version and build number. Tap 检查更新 to check manually. The app also checks once at startup, silently; it shows no error when offline (for example on the camera hotspot).
-- An update downloads the APK, checks its SHA-256 and hands it to the Android installer, which asks you to confirm. Android asks once for permission to let Z Sync install apps.
+- The app checks this repo's latest GitHub release once at startup, silently; it shows no error when offline (for example on the camera hotspot). Settings → 版本 shows the version and build number; tap 检查更新 to check manually.
+- An update downloads the APK, checks its SHA-256 against the digest GitHub lists for it and hands it to the Android installer, which asks you to confirm. Android asks once for permission to let Z Sync install apps.
 - An interrupted sync resumes after the update.
 - Updating from 0.3.1 or older needs one manual install of the new APK, because those versions have no updater.
+- 0.4.0 checks the update service on the log worker instead of GitHub (see below).
 
 ## Camera tab
 
@@ -101,14 +102,14 @@ Download the APK from [Releases](../../releases). Requires Android 10 (API 29) o
 `server/log-worker` is a small Cloudflare Worker with KV storage. It does two jobs:
 
 1. **Log upload.** The Log tab uploads the log on request, and the app uploads on its own after a connection error (at most every 10 minutes) and after a crash. Logs are kept 30 days. Turn automatic upload off in Settings.
-2. **Update service.** The GitHub repo is private, so the app cannot read GitHub releases. CI publishes each tagged APK to the worker instead.
+2. **Update service for 0.4.0.** 0.4.0 checks this worker for updates; later versions read GitHub releases directly. To offer a release to 0.4.0, publish it from your machine with `scripts/publish-update.sh vX.Y.Z` (needs `gh` and `publishToken` in `~/.android/zsync-release.properties`).
 
 | Method and path | Token | Purpose |
 |---|---|---|
 | `POST /upload` | `UPLOAD_TOKEN` | App uploads a log |
 | `GET /logs`, `GET /logs/<key>` | `READ_TOKEN` | List and read logs |
-| `POST /release` | `PUBLISH_TOKEN` | CI publishes an APK (multipart: `code`, `name`, `notes`, `apk`) |
-| `GET /update`, `GET /update/apk` | `UPLOAD_TOKEN` or `READ_TOKEN` | App checks for and downloads the latest APK |
+| `POST /release` | `PUBLISH_TOKEN` | Publish an APK (multipart: `code`, `name`, `notes`, `apk`) |
+| `GET /update`, `GET /update/apk` | `UPLOAD_TOKEN` or `READ_TOKEN` | 0.4.0 checks for and downloads the latest APK |
 
 Read logs:
 
@@ -121,7 +122,6 @@ Setup:
 
 1. In `server/log-worker`, run `npx wrangler deploy`.
 2. Set the secrets: `npx wrangler secret put UPLOAD_TOKEN`, `READ_TOKEN` and `PUBLISH_TOKEN`.
-3. In the GitHub repo, add the secret `ZSYNC_PUBLISH_TOKEN` with the same value as `PUBLISH_TOKEN`.
 
 Release keys start with `rel:`, never expire, and are hidden from `/logs`.
 
@@ -138,8 +138,7 @@ Release signing reads `ZSYNC_KEYSTORE`, `ZSYNC_KEYSTORE_PASSWORD`, `ZSYNC_KEY_AL
 CI (`.github/workflows/build.yml`) runs the unit tests and builds the APK on pushes to `main`, on pull requests and on tags. Pushing a `v*` tag also:
 
 - uses the tag as the version name, and the GitHub run number as the version code;
-- creates a GitHub release with the APK only, using the matching entry in `CHANGELOG.md` as the release notes;
-- publishes the APK to the update service (see above). If Cloudflare refuses the runner (HTTP 403), publish from your machine with `scripts/publish-update.sh vX.Y.Z` (needs `gh` and `publishToken` in `~/.android/zsync-release.properties`).
+- creates a GitHub release with the APK only, using the matching entry in `CHANGELOG.md` as the release notes. The app updates from this release.
 
 ## Protocol sources
 

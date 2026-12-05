@@ -47,10 +47,11 @@ Z Sync 把尼康 Z 系列相机（按 Z6III 开发）的照片同步到 Android 
 
 ### 更新
 
-- 设置 → 版本 显示版本号和构建号。点“检查更新”手动检查。App 启动时也会自动检查一次，离线时（例如连着相机热点）静默跳过，不报错。
-- 更新时，App 下载 APK，校验 SHA-256，然后交给 Android 安装器，由你确认。Android 会要求一次“允许 Z Sync 安装应用”的权限。
+- App 启动时会到本仓库的 GitHub Release 检查一次新版本，离线时（例如连着相机热点）静默跳过，不报错。设置 → 版本 显示版本号和构建号，点“检查更新”可手动检查。
+- 更新时，App 下载 APK，用 GitHub 给出的摘要校验 SHA-256，然后交给 Android 安装器，由你确认。Android 会要求一次“允许 Z Sync 安装应用”的权限。
 - 更新后，被中断的同步会接着继续。
 - 从 0.3.1 或更早版本升级，需要手动安装一次新 APK，因为旧版本没有更新功能。
+- 0.4.0 不查 GitHub，而是查日志服务上的更新服务（见下文）。
 
 ## “相机”页
 
@@ -101,14 +102,14 @@ Z Sync 把尼康 Z 系列相机（按 Z6III 开发）的照片同步到 Android 
 `server/log-worker` 是一个小型 Cloudflare Worker，数据存在 KV 里，承担两项工作：
 
 1. **日志上传。** “日志”页可以手动上传；连接出错（最多每 10 分钟一次）或闪退后，App 也会自动上传。日志保留 30 天。可在设置里关闭自动上传。
-2. **更新服务。** GitHub 仓库是私有的，App 无法读取 GitHub 的 release。CI 改为把每个打了标签的 APK 发布到这个 Worker。
+2. **给 0.4.0 用的更新服务。** 0.4.0 到这个 Worker 检查更新，之后的版本直接读 GitHub Release。要让 0.4.0 收到某个版本，在本机运行 `scripts/publish-update.sh vX.Y.Z` 发布（需要 `gh`，以及 `~/.android/zsync-release.properties` 里的 `publishToken`）。
 
 | 方法和路径 | token | 用途 |
 |---|---|---|
 | `POST /upload` | `UPLOAD_TOKEN` | App 上传日志 |
 | `GET /logs`、`GET /logs/<key>` | `READ_TOKEN` | 列出和读取日志 |
-| `POST /release` | `PUBLISH_TOKEN` | CI 发布 APK（multipart：`code`、`name`、`notes`、`apk`） |
-| `GET /update`、`GET /update/apk` | `UPLOAD_TOKEN` 或 `READ_TOKEN` | App 检查并下载最新 APK |
+| `POST /release` | `PUBLISH_TOKEN` | 发布 APK（multipart：`code`、`name`、`notes`、`apk`） |
+| `GET /update`、`GET /update/apk` | `UPLOAD_TOKEN` 或 `READ_TOKEN` | 0.4.0 检查并下载最新 APK |
 
 读取日志：
 
@@ -121,7 +122,6 @@ curl -H "Authorization: Bearer $READ_TOKEN" https://zsync.zkx.ca/logs/<key>
 
 1. 在 `server/log-worker` 里运行 `npx wrangler deploy`。
 2. 设置 secret：`npx wrangler secret put UPLOAD_TOKEN`、`READ_TOKEN` 和 `PUBLISH_TOKEN`。
-3. 在 GitHub 仓库里添加 secret `ZSYNC_PUBLISH_TOKEN`，值与 `PUBLISH_TOKEN` 相同。
 
 发布用的 key 以 `rel:` 开头，永不过期，并且不会出现在 `/logs` 列表里。
 
@@ -138,8 +138,7 @@ Release 签名从环境变量 `ZSYNC_KEYSTORE`、`ZSYNC_KEYSTORE_PASSWORD`、`ZS
 CI（`.github/workflows/build.yml`）在推送到 `main`、提交 pull request 和推送标签时运行单元测试并构建 APK。推送 `v*` 标签还会：
 
 - 用标签作为版本名，用 GitHub 运行编号作为版本号；
-- 创建 GitHub Release，只附 APK，发布说明取自 `CHANGELOG.md` 中对应的条目；
-- 把 APK 发布到更新服务（见上文）。如果 Cloudflare 拒绝 GitHub 的运行器（HTTP 403），在本机运行 `scripts/publish-update.sh vX.Y.Z` 发布（需要 `gh`，以及 `~/.android/zsync-release.properties` 里的 `publishToken`）。
+- 创建 GitHub Release，只附 APK，发布说明取自 `CHANGELOG.md` 中对应的条目。App 从这个 Release 更新。
 
 ## 协议来源
 

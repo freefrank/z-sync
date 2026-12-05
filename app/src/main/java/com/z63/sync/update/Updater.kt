@@ -20,11 +20,13 @@ import java.net.URL
 import java.security.MessageDigest
 
 /**
- * In-app update. The GitHub repo is private, so CI publishes each tagged APK to the log worker
- * (`server/log-worker`, `/release`) and the app reads it back with its upload token.
+ * In-app update from GitHub Releases. The repo is public, so the latest release and its APK are
+ * read without a token. Versions compare by name ("0.4.1"), since run numbers are not on GitHub.
  */
 object Updater {
-    data class Release(val code: Int, val name: String, val notes: String, val sha256: String, val size: Long)
+    private const val REPO = "freefrank/z-sync"
+
+    data class Release(val name: String, val notes: String, val url: String, val sha256: String?, val size: Long)
 
     data class State(
         val checking: Boolean = false,
@@ -35,42 +37,69 @@ object Updater {
         /** Download progress 0..1 while downloading. */
         val progress: Float? = null,
         val error: String? = null,
-        /** The user closed the prompt for this version code. */
-        val dismissed: Int = 0,
+        /** The user closed the prompt for this version name. */
+        val dismissed: String? = null,
     )
 
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state
 
-    val configured get() = BuildConfig.LOG_TOKEN.isNotBlank() && BuildConfig.LOG_URL.isNotBlank()
-
-    private fun base() = BuildConfig.LOG_URL.trimEnd('/')
-
-    private fun open(path: String, timeout: Int): HttpURLConnection =
-        (URL(base() + path).openConnection() as HttpURLConnection).apply {
+    private fun open(url: String, timeout: Int): HttpURLConnection =
+        (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = timeout
             readTimeout = timeout * 2
-            setRequestProperty("Authorization", "Bearer ${BuildConfig.LOG_TOKEN}")
+            setRequestProperty("User-Agent", "ZSync/${BuildConfig.VERSION_NAME}")
         }
 
+    /** "0.4.1" → [0, 4, 1]; a suffix such as "-ci.23" is ignored. */
+    internal fun parts(v: String): List<Int> =
+        v.removePrefix("v").substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
+
+    internal fun newer(a: String, b: String): Boolean {
+        val x = parts(a)
+        val y = parts(b)
+        for (i in 0 until maxOf(x.size, y.size)) {
+            val d = x.getOrElse(i) { 0 } - y.getOrElse(i) { 0 }
+            if (d != 0) return d > 0
+        }
+        return false
+    }
+
+    /** The latest (non-draft, non-prerelease) GitHub release, or null when there is none or it has no APK. */
+    internal fun parse(json: String): Release? {
+        val j = JSONObject(json)
+        val assets = j.getJSONArray("assets")
+        for (i in 0 until assets.length()) {
+            val a = assets.getJSONObject(i)
+            if (!a.getString("name").endsWith(".apk")) continue
+            return Release(
+                name = j.getString("tag_name").removePrefix("v"),
+                notes = j.optString("body"),
+                url = a.getString("browser_download_url"),
+                sha256 = a.optString("digest").takeIf { it.startsWith("sha256:") }?.removePrefix("sha256:"),
+                size = a.optLong("size"),
+            )
+        }
+        return null
+    }
+
     /**
-     * Asks the worker for the latest release. [manual] reports the outcome; the startup check
+     * Asks GitHub for the latest release. [manual] reports the outcome; the startup check
      * stays silent on failure, as the camera hotspot often leaves the phone without internet.
      */
     suspend fun check(manual: Boolean) {
-        if (!configured || _state.value.checking) return
+        if (_state.value.checking) return
         _state.update { it.copy(checking = true, note = if (manual) "正在检查…" else it.note) }
         val r = withContext(Dispatchers.IO) {
             runCatching {
-                val c = open("/update", 6000)
+                val c = open("https://api.github.com/repos/$REPO/releases/latest", 8000)
+                c.setRequestProperty("Accept", "application/vnd.github+json")
                 try {
                     when (val code = c.responseCode) {
-                        200 -> {
-                            val j = JSONObject(c.inputStream.bufferedReader().use { it.readText() })
-                            Release(j.getInt("code"), j.optString("name"), j.optString("notes"), j.getString("sha256"), j.getLong("size"))
-                        }
+                        200 -> parse(c.inputStream.bufferedReader().use { it.readText() })
                         404 -> null
-                        else -> throw IOException("服务器返回 $code")
+                        403, 429 -> throw IOException("GitHub 请求过于频繁，稍后再试")
+                        else -> throw IOException("GitHub 返回 $code")
                     }
                 } finally {
                     c.disconnect()
@@ -78,7 +107,7 @@ object Updater {
             }
         }
         val rel = r.getOrNull()
-        val newer = rel?.takeIf { it.code > BuildConfig.VERSION_CODE }
+        val newer = rel?.takeIf { newer(it.name, BuildConfig.VERSION_NAME) }
         _state.update {
             it.copy(
                 checking = false,
@@ -89,13 +118,13 @@ object Updater {
                     newer != null -> null
                     else -> "已是最新版本"
                 },
-                dismissed = if (manual) 0 else it.dismissed,
+                dismissed = if (manual) null else it.dismissed,
             )
         }
-        if (newer != null) LogBook.i("update", "发现新版本 ${newer.name}（${newer.code}）")
+        if (newer != null) LogBook.i("update", "发现新版本 ${newer.name}")
     }
 
-    fun dismiss() = _state.update { it.copy(dismissed = it.available?.code ?: 0, error = null) }
+    fun dismiss() = _state.update { it.copy(dismissed = it.available?.name, error = null) }
 
     /** Downloads, verifies and hands the APK to the system installer, which asks the user. */
     suspend fun install(ctx: Context) {
@@ -124,9 +153,9 @@ object Updater {
     private fun download(ctx: Context, rel: Release): File {
         val dir = File(ctx.cacheDir, "update").apply { mkdirs() }
         dir.listFiles()?.forEach { it.delete() }
-        val f = File(dir, "zsync-${rel.code}.apk")
+        val f = File(dir, "zsync-${rel.name}.apk")
         val md = MessageDigest.getInstance("SHA-256")
-        val c = open("/update/apk", 15_000)
+        val c = open(rel.url, 15_000)
         try {
             if (c.responseCode != 200) throw IOException("下载失败：服务器返回 ${c.responseCode}")
             val total = c.getHeaderField("content-length")?.toLongOrNull() ?: rel.size
@@ -148,7 +177,7 @@ object Updater {
             c.disconnect()
         }
         val hex = md.digest().joinToString("") { "%02x".format(it) }
-        if (!hex.equals(rel.sha256, ignoreCase = true)) {
+        if (rel.sha256 != null && !hex.equals(rel.sha256, ignoreCase = true)) {
             f.delete()
             throw IOException("安装包校验失败")
         }

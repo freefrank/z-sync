@@ -29,7 +29,7 @@ import kotlinx.coroutines.launch
 fun UpdateDialog(act: MainActivity) {
     val st by Updater.state.collectAsState()
     val rel = st.available ?: return
-    if (st.dismissed == rel.code && st.progress == null) return
+    if (st.dismissed == rel.name && st.progress == null) return
     val scope = rememberCoroutineScope()
     AlertDialog(
         onDismissRequest = { if (st.progress == null) Updater.dismiss() },
@@ -77,10 +77,8 @@ fun VersionRow() {
             }
             if (line != null) Text(line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        if (Updater.configured) {
-            OutlinedButton(enabled = !st.checking, onClick = { scope.launch { Updater.check(manual = true) } }) {
-                Text(if (st.available != null) "更新" else "检查更新")
-            }
+        OutlinedButton(enabled = !st.checking, onClick = { scope.launch { Updater.check(manual = true) } }) {
+            Text(if (st.available != null) "更新" else "检查更新")
         }
     }
 }

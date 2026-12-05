@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+- In-app update reads this repo's latest GitHub release directly and compares version names; the APK is checked against the SHA-256 digest GitHub lists for it.
+- CI no longer publishes tagged APKs to the update service on the log worker.
+
 ## [0.4.0] - 2026-12-04
 
 ### Added
