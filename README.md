@@ -20,7 +20,7 @@ If something fails with your body or firmware, export the log (Log tab) and open
 - **Three ways to connect**
   - **Camera hotspot (AP):** the phone joins the camera's Wi-Fi. Save the SSID and password and the app joins for you (one system prompt), or use a hotspot you already joined.
   - **Same router (STA):** finds the camera by saved IP, Bonjour (`_ptp._tcp`) or a scan of port 15740 on the subnet. On first connection the app shows a 4-digit code to compare with the camera.
-  - **Bluetooth (experimental):** the phone talks to the camera over BLE using SnapBridge's LSS protocol, through Nikon's `libLsSec` library. The app asks the camera to turn on its hotspot and reads the SSID and password, so originals move over Wi-Fi without touching the camera menu.
+  - **Bluetooth (experimental):** the phone talks to the camera over BLE using SnapBridge's LSS protocol, with its crypto reimplemented in Kotlin. The app asks the camera to turn on its hotspot and reads the SSID and password, so originals move over Wi-Fi without touching the camera menu.
 - **Receive while the camera is off (experimental):** with "Upload while off" on the camera, a switched-off camera advertises pending pictures. The app fetches them over Bluetooth Classic: a 2 MP preview by default, or the original if you choose (slow). Videos are skipped.
 - **What to sync:** any combination of a 2MP or 8MP copy, the JPEG/HEIF (`.HIF`) original, RAW (`.NEF`/`.NRW`) and video.
 - **Scope:** only new shots (taken after the first connection to that camera), or the whole card.
@@ -101,7 +101,6 @@ Download the APK from [Releases](../../releases). Requires Android 10 (API 29) o
 ## Limits
 
 - **Bluetooth is not yet verified on a real camera.** The BLE conversation, the RFCOMM framing and which side connects have not been tested on a Z6III. Bluetooth pairing from 0.2.x must be redone; the old handshake had the nonce words in the wrong order.
-- **`libLsSec-jni.so` is Nikon's library**, copied from SnapBridge 2.13.3 for private use. It handles the challenge, the session key and decryption of the Wi-Fi credentials.
 - **Wi-Fi ends when the camera turns off.** Z Sync waits and reconnects a few seconds after the camera is switched on again. With Bluetooth receive on, pictures still pending at power-off come over Bluetooth.
 - **Client identity:** hotspot mode uses the same client identity as SnapBridge. Router mode uses a per-install identity that the camera pairs with. Clearing app data means pairing again.
 - **HIF in the gallery** gets the extension `.HEIC` (same format), because Android's media store only keeps extensions it knows. Files the gallery cannot hold (such as N-RAW `.NEV`) go to `Download/<folder>`. To keep original names, choose a custom folder.
@@ -155,6 +154,6 @@ CI (`.github/workflows/build.yml`) runs the unit tests and builds the APK on pus
 - PTP/IP framing: CIPA DC-005; [libgphoto2](https://github.com/gphoto/libgphoto2) `camlibs/ptp2`; [airnef](https://github.com/horshack-dpreview/airnef).
 - Nikon BLE pairing: [furble](https://github.com/gkoh/furble), [nsg](https://github.com/hurui200320/nsg).
 - STA pairing (`0x952B` / `0x935A`), Bonjour discovery and Nikon quirks: [zf-capture-one-helper](https://github.com/open-nikonz/zf-capture-one-helper), [LutCameraPro](https://github.com/laodamanbaout/LutCameraPro-), [Zync](https://github.com/sa1to-asuka/Zync).
-- The AP identity, the LSS BLE protocol, the Bluetooth Classic framing and the auto-transfer operations come from reading SnapBridge 2.13.3. Nikon's `libLsSec-jni.so` from that APK is bundled. No other Nikon code is included.
+- The AP identity, the LSS BLE protocol, the Bluetooth Classic framing and the auto-transfer operations come from reading SnapBridge 2.13.3. The LSS crypto (challenge, session key, Wi-Fi credential cipher) is a Kotlin reimplementation of its `libLsSec-jni.so`, checked against vectors captured from that library. No Nikon code or binaries are included.
 
 Not affiliated with Nikon. Nikon, Z and SnapBridge are trademarks of Nikon Corporation.

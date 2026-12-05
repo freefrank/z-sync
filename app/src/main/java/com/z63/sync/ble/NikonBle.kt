@@ -92,8 +92,8 @@ class NikonBle(private val ctx: Context) {
     private val prefs = ctx.getSharedPreferences("ble2", Context.MODE_PRIVATE)
     private val adapter: BluetoothAdapter? get() = ctx.getSystemService(BluetoothManager::class.java)?.adapter
     /**
-     * One radio conversation at a time, BLE or Classic: libLsSec keeps a single global state, so
-     * every sequence from init to snapshot/decrypt must run under this lock.
+     * One radio conversation at a time, BLE or Classic: each runs its LSS challenge from start to
+     * finish under this lock.
      */
     val radioLock = Mutex()
 
@@ -426,10 +426,10 @@ class NikonBle(private val ctx: Context) {
     }
 
     private suspend fun authenticate(link: Link) {
-        val sec = LsSec.load() ?: throw java.io.IOException("此版本缺少 libLsSec，无法蓝牙认证")
+        val sec = LsSec()
         link.sec = sec
         val id = deviceId
-        sec.init(System.currentTimeMillis().toInt())
+        sec.init()
         val ourNonce = sec.stage1()
         link.write(AUTHENTICATION, byteArrayOf(1) + ourNonce + id)
         val s2 = link.await(AUTHENTICATION, 5000) ?: throw java.io.IOException("相机未回应认证（第 2 步）")

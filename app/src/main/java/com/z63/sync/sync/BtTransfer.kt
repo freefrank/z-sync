@@ -202,8 +202,7 @@ class BtTransfer(
             LogBook.i("bt", "相机通过经典蓝牙连入")
             runCatching {
                 session.withLock {
-                    val sec = LsSec.load() ?: throw IOException("缺少 libLsSec")
-                    runSession(sock, sec)
+                    runSession(sock, LsSec())
                 }
             }.onFailure { LogBook.w("bt", "蓝牙传图失败", it); LogUploader.auto("bt") }
         }

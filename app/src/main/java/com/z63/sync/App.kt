@@ -38,7 +38,6 @@ class App : Application() {
         LogBook.init(this)
         LogUploader.installCrashHandler()
         LogUploader.onAppStart()
-        Thread { LogBook.i("lssec", "LsSec：" + com.z63.sync.ble.LsSec.probe()) }.start()
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(CH_SERVICE, "同步服务", NotificationManager.IMPORTANCE_LOW).apply {

@@ -114,7 +114,7 @@ class BtcClient(private val input: InputStream, private val output: OutputStream
      */
     fun authenticate(sec: LsSec, deviceId: ByteArray): LsSec.Snapshot? {
         require(deviceId.size == 8)
-        sec.init(java.util.Random().nextInt())
+        sec.init()
         val ourNonce = sec.stage1()
         send(0xA1A1, 1, 0, ourNonce + deviceId)
         val s2 = next(10_000)

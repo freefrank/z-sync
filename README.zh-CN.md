@@ -20,7 +20,7 @@ Z Sync 把尼康 Z 系列相机（按 Z6III 开发）的照片同步到 Android 
 - **三种连接方式**
   - **相机热点（AP）**：手机连上相机的 Wi-Fi。保存 SSID 和密码后，App 会自动连接（系统弹一次确认）；也可以使用你已经连上的热点。
   - **同一路由器（STA）**：按已保存的 IP、Bonjour（`_ptp._tcp`）或扫描子网 15740 端口找到相机。首次连接时，App 显示 4 位验证码，和相机上的核对。
-  - **蓝牙（实验）**：手机通过 BLE 用 SnapBridge 的 LSS 协议和相机通信，调用尼康自己的 `libLsSec` 库。App 让相机打开热点并读出 SSID 和密码，原图再走 Wi-Fi 传输，不用在相机菜单里操作。
+  - **蓝牙（实验）**：手机通过 BLE 用 SnapBridge 的 LSS 协议和相机通信，其中的加密部分用 Kotlin 重新实现。App 让相机打开热点并读出 SSID 和密码，原图再走 Wi-Fi 传输，不用在相机菜单里操作。
 - **相机关机后接收（实验）**：相机开启“关机时上传”后，关机的相机会广播有待传照片。App 通过经典蓝牙取回：默认是 200 万像素小图，也可以选原图（较慢）。视频跳过。
 - **同步内容**：2MP 或 8MP 缩小副本、JPEG/HEIF（`.HIF`）原片、RAW（`.NEF`/`.NRW`）、视频，可任意组合。
 - **同步范围**：只同步新照片（第一次连接这台相机之后拍的），或整张卡。
@@ -101,7 +101,6 @@ Z Sync 把尼康 Z 系列相机（按 Z6III 开发）的照片同步到 Android 
 ## 限制
 
 - **蓝牙还没有在真机相机上验证。** BLE 通信流程、RFCOMM 帧格式，以及由哪一方发起连接，都还没在 Z6III 上测过。0.2.x 的蓝牙配对需要重做：旧握手的 nonce 字顺序错了。
-- **`libLsSec-jni.so` 是尼康的库**，从 SnapBridge 2.13.3 复制，仅供个人使用。它负责认证、会话密钥和 Wi-Fi 密码解密。
 - **相机关机后 Wi-Fi 连接会断开。** Z Sync 会等待，相机开机几秒内自动重连。打开蓝牙接收时，关机时还没传的照片会走蓝牙。
 - **客户端身份**：热点模式使用和 SnapBridge 相同的客户端身份。局域网模式使用每次安装生成的身份，并与相机配对。清除 App 数据后需要重新配对。
 - **HIF 存入相册**时扩展名变为 `.HEIC`（格式相同），因为 Android 媒体库只保留它认识的扩展名。相册放不下的文件（如 N-RAW `.NEV`）会存到 `Download/<文件夹>`。想保留原名，请选择自定义文件夹。
@@ -155,6 +154,6 @@ CI（`.github/workflows/build.yml`）在推送到 `main`、提交 pull request �
 - PTP/IP 帧格式：CIPA DC-005；[libgphoto2](https://github.com/gphoto/libgphoto2) `camlibs/ptp2`；[airnef](https://github.com/horshack-dpreview/airnef)。
 - 尼康 BLE 配对：[furble](https://github.com/gkoh/furble)、[nsg](https://github.com/hurui200320/nsg)。
 - STA 配对（`0x952B` / `0x935A`）、Bonjour 发现和尼康机身的各种特殊情况：[zf-capture-one-helper](https://github.com/open-nikonz/zf-capture-one-helper)、[LutCameraPro](https://github.com/laodamanbaout/LutCameraPro-)、[Zync](https://github.com/sa1to-asuka/Zync)。
-- 热点身份、LSS BLE 协议、经典蓝牙帧格式和自动传输命令来自对 SnapBridge 2.13.3 的阅读。仓库打包了该 APK 中尼康的 `libLsSec-jni.so`，不含其他尼康代码。
+- 热点身份、LSS BLE 协议、经典蓝牙帧格式和自动传输命令来自对 SnapBridge 2.13.3 的阅读。LSS 加密（认证、会话密钥、Wi-Fi 密码解密）是对其中 `libLsSec-jni.so` 的 Kotlin 重新实现，并用从该库采集的测试向量核对过。仓库不含任何尼康代码或二进制文件。
 
 本项目与尼康无关。Nikon、Z 和 SnapBridge 是株式会社尼康的商标。
