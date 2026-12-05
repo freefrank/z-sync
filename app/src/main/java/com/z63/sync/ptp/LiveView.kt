@@ -241,6 +241,7 @@ class LiveView(private val client: PtpIpClient, private val ops: Set<Int>) {
         fun shutterNikon(v: Long): String? {
             if (v == 0xFFFFFFFFL) return "B"
             if (v == 0xFFFFFFFDL) return "T"
+            if (v == 0xFFFFFFFEL) return "X" // flash sync speed
             val num = (v ushr 16).toInt()
             val den = (v and 0xFFFF).toInt()
             if (num == 0 || den == 0) return null

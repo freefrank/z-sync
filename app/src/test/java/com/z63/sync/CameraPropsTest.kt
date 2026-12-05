@@ -68,6 +68,13 @@ class CameraPropsTest {
         assertFalse(Control.APERTURE.allowedIn(Control.MODE_P))
         assertTrue(Control.ISO.allowedIn(Control.MODE_P))
         assertTrue(Control.APERTURE.allowedIn(null))
+        assertTrue(Control.SHUTTER.allowedIn(0x8050)) // U1: left to the camera
+        assertFalse(Control.APERTURE.allowedIn(0x8010)) // AUTO
+        assertEquals("X", Control.SHUTTER.format(0xD100, 0xFFFFFFFEL))
+        assertEquals(
+            listOf(0x100FAL, 0xFFFFFFFEL),
+            Control.SHUTTER.offered(0xD100, listOf(0x100FAL, 0xFFFFFFFFL, 0xFFFFFFFEL, 0xFFFFFFFDL)),
+        )
     }
 
     @Test fun setsReadsBackAndReportsRefusals() {

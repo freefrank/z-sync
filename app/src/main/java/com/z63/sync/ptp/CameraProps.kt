@@ -97,15 +97,23 @@ enum class Control(val label: String, val codes: List<Int>) {
     }
 
     /**
-     * Whether exposure program [mode] (0x500E) lets this be changed: shutter in S and M,
-     * aperture in A and M. Null mode (not readable) allows everything.
+     * False when exposure program [mode] (0x500E) is known to fix this: shutter speed in P, A and
+     * the auto and scene modes, aperture in P, S and those. Other modes (U1 to U3, unknown) are
+     * left to the camera.
      */
     fun allowedIn(mode: Int?): Boolean = when {
         mode == null -> true
-        this == SHUTTER -> mode == MODE_M || mode == MODE_S
-        this == APERTURE -> mode == MODE_M || mode == MODE_A
+        this == SHUTTER -> mode != MODE_P && mode != MODE_A && mode !in SCENES
+        this == APERTURE -> mode != MODE_P && mode != MODE_S && mode !in SCENES
         else -> true
     }
+
+    /**
+     * Values worth offering in the picker. Bulb and time need a second release the remote does
+     * not send, so they are left out (still shown when the camera is already set to one).
+     */
+    fun offered(code: Int, values: List<Long>): List<Long> =
+        if (this == SHUTTER) values.filter { it != 0xFFFFFFFFL && !(code == 0xD100 && it == 0xFFFFFFFDL) } else values
 
     companion object {
         const val DPC_MODE = 0x500E
@@ -113,6 +121,8 @@ enum class Control(val label: String, val codes: List<Int>) {
         const val MODE_P = 2
         const val MODE_A = 3
         const val MODE_S = 4
+        /** Nikon AUTO and scene modes. */
+        private val SCENES = 0x8010..0x8018
 
         fun modeName(mode: Int): String = MODES[mode] ?: "0x%X".format(mode)
 

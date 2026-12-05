@@ -11,8 +11,8 @@ Z Sync copies photos from a Nikon Z camera (developed for the Z6III) to an Andro
 | Wi-Fi, same router (STA) | Verified on a Nikon Z6III, firmware 1.10 and 2.01 |
 | Wi-Fi, camera hotspot (AP) | Verified on a Nikon Z6III, firmware 1.10 |
 | Bluetooth (LSS pairing, camera Wi-Fi on request, receive while camera is off) | Implemented; not yet verified on a real camera |
-| Remote tab: live view, tap to focus, shutter | Verified on a Nikon Z6III, firmware 2.01 |
-| Remote tab: shooting settings, self-timer, grid | Tested against a simulated camera only |
+| Remote tab: live view and shutter | Verified on a Nikon Z6III |
+| Remote tab: tap to focus, shooting settings, self-timer, grid | Tested against a simulated camera only |
 
 If something fails with your body or firmware, export the log (Log tab) and open an issue.
 
@@ -73,7 +73,7 @@ Download the APK from [Releases](../../releases). Requires Android 10 (API 29) o
 
 - Works over Wi-Fi once the Sync tab is connected to the camera. Live view runs only while the tab is open.
 - The top bar shows exposure mode, battery and shots remaining.
-- Below the picture: shutter speed, aperture, ISO, exposure compensation, white balance and focus mode. Tap one to pick a value from the list the camera offers; the ISO list starts with an auto ISO switch. Shutter speed can be changed in S and M, aperture in A and M; a greyed-out setting tells you why when tapped. Turning a dial on the camera updates the values.
+- Below the picture: shutter speed, aperture, ISO, exposure compensation, white balance and focus mode. Tap one to pick a value from the list the camera offers; the ISO list starts with an auto ISO switch. Shutter speed cannot be changed in P and A, aperture not in P and S; a greyed-out setting tells you why when tapped. Bulb and time are not offered. Turning a dial on the camera updates the values.
 - 定时 next to the shutter button sets a self-timer of 2, 3, 5 or 10 seconds. The countdown shows over the picture; press the shutter button again to cancel. Leaving the tab cancels it too.
 - 网格 in the top bar draws a rule-of-thirds or golden-ratio (0.382 / 0.618) grid over the picture. Both choices are remembered.
 - Tap the picture to move the focus point there and focus. The box turns green when the camera reports focus and red when it does not.

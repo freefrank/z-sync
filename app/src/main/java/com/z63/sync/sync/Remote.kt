@@ -114,7 +114,9 @@ class Remote(private val engine: SyncEngine) {
                 withContext(NonCancellable) { v?.let { runCatching { it.stop() } } }
                 engine.eventTap = null
                 engine.holdTransfers = false
-                _state.update { it.copy(live = false, connecting = false, frame = null, afBox = null, shooting = false, countdown = null) }
+                _state.update {
+                    it.copy(live = false, connecting = false, frame = null, afBox = null, shooting = false, countdown = null, controls = emptyMap())
+                }
             }
         }
     }
@@ -124,7 +126,9 @@ class Remote(private val engine: SyncEngine) {
             val s = engine.liveSession
             if (s == null) {
                 lv = null
-                _state.update { it.copy(live = false, connecting = false, frame = null, message = "未连接相机：先在“同步”页通过 Wi-Fi 连上相机") }
+                _state.update {
+                    it.copy(live = false, connecting = false, frame = null, controls = emptyMap(), message = "未连接相机：先在“同步”页通过 Wi-Fi 连上相机")
+                }
                 delay(1000)
                 continue
             }
@@ -152,7 +156,7 @@ class Remote(private val engine: SyncEngine) {
                 val gone = s.client.isClosed
                 if (!gone) LogBook.w("remote", "实时取景中断", e)
                 _state.update {
-                    it.copy(live = false, connecting = false, frame = null, afBox = null,
+                    it.copy(live = false, connecting = false, frame = null, afBox = null, controls = emptyMap(),
                         message = if (gone) "相机连接已断开，等待重连…" else (e.message ?: "实时取景失败"))
                 }
                 delay(if (gone) 1000 else 3000)
@@ -282,10 +286,13 @@ class Remote(private val engine: SyncEngine) {
         if (!probed) {
             probed = true
             val listed = engine.liveSession?.info?.props.orEmpty()
+            LogBook.d("remote", "相机列出 ${listed.size} 个属性：" + listed.sorted().joinToString(" ") { "%04X".format(it) })
             for (c in Control.entries) {
                 for (code in c.codes) {
                     if (listed.isNotEmpty() && code !in listed) continue
                     val d = v.desc(code) ?: continue
+                    // Two codes are guessed for auto ISO; take only an on/off value.
+                    if (c == Control.AUTO_ISO && (d.type !in 1..2 || !(d.values + d.current).all { it in 0..1 })) continue
                     chosen[c] = code
                     LogBook.i(
                         "remote",
@@ -362,6 +369,8 @@ class Remote(private val engine: SyncEngine) {
             return
         }
         if (lv == null || st.shooting) return
+        // Mark the state now, so a quick second tap cancels instead of starting another job.
+        _state.update { if (seconds > 0) it.copy(countdown = seconds, message = null) else it.copy(shooting = true, message = null) }
         timerJob = scope.launch {
             try {
                 for (left in seconds downTo 1) {
@@ -376,7 +385,10 @@ class Remote(private val engine: SyncEngine) {
     }
 
     private fun release() {
-        val v = lv ?: return
+        val v = lv ?: run {
+            _state.update { it.copy(shooting = false) }
+            return
+        }
         _state.update { it.copy(shooting = true, message = null) }
         capturing = true
         val r = try {

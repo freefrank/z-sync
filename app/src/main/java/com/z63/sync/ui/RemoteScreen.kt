@@ -261,7 +261,7 @@ private fun ControlRow(st: Remote.State, open: Control?, onTap: (Control) -> Uni
 
 @Composable
 private fun ValueStrip(c: Control, s: Remote.Setting, autoIso: Remote.Setting?, remote: Remote) {
-    val values = s.desc.values
+    val values = c.offered(s.code, s.desc.values)
     val list = rememberLazyListState()
     LaunchedEffect(c, values) {
         val i = values.indexOf(s.desc.current)
