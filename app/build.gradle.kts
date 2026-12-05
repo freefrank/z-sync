@@ -15,7 +15,7 @@ android {
         minSdk = 29
         targetSdk = 34
         versionCode = (System.getenv("VERSION_CODE") ?: "1").toInt()
-        versionName = System.getenv("VERSION_NAME") ?: "0.6.0"
+        versionName = System.getenv("VERSION_NAME") ?: "0.7.0"
         // Log receiver (server/log-worker). The token only allows uploads, not reading.
         val logProps = Properties().apply {
             val f = File(System.getProperty("user.home"), ".android/zsync-release.properties")

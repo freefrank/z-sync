@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.7.0] - 2026-12-05
 
 ### Added
 - 遥控 tab: long-press a setting to put it back (亮度 to ±0, ISO and white balance to auto); the ISO list starts with 自动.
