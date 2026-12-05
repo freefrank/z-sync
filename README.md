@@ -31,6 +31,7 @@ If something fails with your body or firmware, export the log (Log tab) and open
 - **Fast file lists:** file metadata is stored per camera, so after the first sync only new files are read.
 - **Background operation:** a foreground service keeps the transfer running after the app is closed. It can start on boot. The UI only observes the service, so reopening the app reattaches to the running transfer.
 - **Camera tab:** browse the card with thumbnails and download a hand-picked selection (see [Camera tab](#camera-tab)).
+- **Remote shooting:** live view, tap to focus and a shutter button over Wi-Fi (see [Remote tab](#remote-tab)).
 - **In-app update:** see [Updates](#updates).
 
 ## Camera setup (Z6III)
@@ -65,6 +66,14 @@ Download the APK from [Releases](../../releases). Requires Android 10 (API 29) o
 - Preview uses the camera's large thumbnail when it offers one, otherwise the JPEG/HEIF original. RAW-only shots and videos show the small thumbnail.
 - Tile marks: ✓ original saved, ↓ queued, ! failed. A resized copy shows as, for example, "2MP✓".
 - A 2MP picture received over Bluetooth and a 2MP copy made over Wi-Fi share one record, so the picture is not saved twice.
+
+## Remote tab
+
+- Works over Wi-Fi once the Sync tab is connected to the camera. Live view runs only while the tab is open.
+- The top bar shows exposure mode, shutter speed, aperture, ISO, exposure compensation, battery and shots remaining.
+- Tap the picture to move the focus point there and focus. The box turns green when the camera reports focus and red when it does not.
+- The round button takes a picture on the camera's card, without refocusing. Live view comes back after the shot.
+- While the tab is open, no new downloads start, so live view gets the connection. Auto sync picks up the new shots after you leave the tab.
 
 ## Settings
 

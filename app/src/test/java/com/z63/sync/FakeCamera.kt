@@ -26,10 +26,34 @@ class FakeCamera(
     /** Close the command socket after sending this many object bytes in total (once). */
     var dropAfterBytes: Long = -1,
     var maxCommandConnections: Int = 1,
+    /** Offer live view, tap-to-focus and release (Z6III after pairing). */
+    var remote: Boolean = false,
+    listenPort: Int = 0,
 ) : AutoCloseable {
+    /** Picture served after the 384-byte live view header; replace for a decodable image. */
+    var lvJpeg: () -> ByteArray = { byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0, 0, 0xFF.toByte(), 0xD9.toByte()) }
+    @Volatile var liveOn = false
+    @Volatile var afX = 3024
+    @Volatile var afY = 2016
+    /** Focus result AfDrive reports: true = in focus, false = 0xA002. */
+    @Volatile var focusOk = true
+    @Volatile private var afPending = false
+    @Volatile private var readyBusy = 0
+    @Volatile private var focusState = 0
+    val captureParams = CopyOnWriteArrayList<IntArray>()
+    var props = mutableMapOf(
+        0x500E to PtpWriter().u16(1).toByteArray(),
+        0xD100 to PtpWriter().u32((1 shl 16) or 250).toByteArray(),
+        0x5007 to PtpWriter().u16(280).toByteArray(),
+        0x500F to PtpWriter().u16(400).toByteArray(),
+        0x5010 to PtpWriter().u16(-300).toByteArray(),
+        0x5001 to byteArrayOf(80),
+        0xD1F1 to PtpWriter().u32(1234).toByteArray(),
+    )
+
     class Obj(val name: String, val data: ByteArray, val captured: String = "20261128T101500", val format: Int = 0x3000, val parent: Int = 0)
 
-    private val server = ServerSocket(0)
+    private val server = ServerSocket(listenPort)
     val port get() = server.localPort
     private val sockets = CopyOnWriteArrayList<Socket>()
     val opLog = CopyOnWriteArrayList<Int>()
@@ -173,6 +197,30 @@ class FakeCamera(
             Ptp.OC_GET_THUMB -> { data(s, out, tid, byteArrayOf(1, 2, 3)); respond(out, tid, ok) }
             Ptp.OC_NIKON_CHECK_EVENT -> { data(s, out, tid, PtpWriter().u16(0).toByteArray()); respond(out, tid, ok) }
             Ptp.OC_NIKON_PAIRING_START -> { data(s, out, tid, byteArrayOf(0, 0, 4, 7, 1, 9)); respond(out, tid, ok) }
+            0x9201 -> if (!remote) respond(out, tid, Ptp.RC_OPERATION_NOT_SUPPORTED) else { liveOn = true; readyBusy = 2; respond(out, tid, ok) }
+            0x9202 -> { liveOn = false; respond(out, tid, ok) }
+            0x9203 -> if (!liveOn) respond(out, tid, 0xA00B) else { data(s, out, tid, lvFrame()); respond(out, tid, ok) }
+            0x9205 -> if (!liveOn) respond(out, tid, 0xA00B) else { afX = p[0]; afY = p[1]; focusState = 0; respond(out, tid, ok) }
+            0x90C1 -> { afPending = true; readyBusy = 2; respond(out, tid, ok) }
+            0x9206 -> { afPending = false; respond(out, tid, ok) }
+            0x90C8 -> when {
+                readyBusy > 0 -> { readyBusy--; respond(out, tid, Ptp.RC_DEVICE_BUSY) }
+                afPending -> { afPending = false; focusState = if (focusOk) 2 else 1; respond(out, tid, if (focusOk) ok else 0xA002) }
+                else -> respond(out, tid, ok)
+            }
+            0x9207 -> {
+                captureParams += p
+                val h = 0x20000 + captureParams.size
+                objects[h] = Obj("DSC_%04d.JPG".format(captureParams.size), lvJpeg())
+                liveOn = false // the Z6III-style end of live view after a shot
+                readyBusy = 1
+                respond(out, tid, ok)
+                emitObjectAdded(h)
+            }
+            Ptp.OC_GET_DEVICE_PROP_VALUE -> {
+                val v = props[p[0]] ?: run { respond(out, tid, 0x200A); return }
+                data(s, out, tid, v); respond(out, tid, ok)
+            }
             Ptp.OC_NIKON_PAIRING_SUBMIT -> {
                 if (p.firstOrNull() == Ptp.RC_OK) paired = true
                 respond(out, tid, ok)
@@ -181,11 +229,23 @@ class FakeCamera(
         }
     }
 
+    /** mtplvcap's 0x9203 layout: 384-byte big-endian header, then the JPEG. */
+    private fun lvFrame(): ByteArray {
+        val h = java.nio.ByteBuffer.allocate(384)
+        h.putShort(8, 640); h.putShort(10, 424)
+        h.putShort(12, 6048); h.putShort(14, 4032)
+        h.putShort(24, 600); h.putShort(26, 400)
+        h.putShort(28, afX.toShort()); h.putShort(30, afY.toShort())
+        h.put(48, focusState.toByte())
+        return h.array() + lvJpeg()
+    }
+
     private fun deviceInfo(): ByteArray {
         val ops = if (restricted && !paired) {
             listOf(0x1001, 0x1002, 0x1003, Ptp.OC_NIKON_PAIRING_START, Ptp.OC_NIKON_PAIRING_SUBMIT)
         } else {
-            listOf(0x1001, 0x1002, 0x1003, 0x1004, 0x1007, 0x1008, 0x100A, 0x101B, 0x90C7, 0x9201, 0x9203, 0x9431)
+            listOf(0x1001, 0x1002, 0x1003, 0x1004, 0x1007, 0x1008, 0x100A, 0x101B, 0x90C7, 0x9201, 0x9203, 0x9431) +
+                (if (remote) listOf(0x1015, 0x90C1, 0x90C8, 0x9202, 0x9205, 0x9206, 0x9207) else emptyList())
         }
         val w = PtpWriter().u16(100).u32(0x0A).u16(100).str("microsoft.com: 1.0").u16(0)
         w.u32(ops.size); ops.forEach { w.u16(it) }

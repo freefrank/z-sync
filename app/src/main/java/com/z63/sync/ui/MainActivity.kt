@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Camera
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Subject
@@ -109,6 +110,7 @@ private fun Root(act: MainActivity) {
                 listOf(
                     Triple("同步", Icons.Default.Sync, 0),
                     Triple("相机", Icons.Default.CameraAlt, 1),
+                    Triple("遥控", Icons.Default.Camera, 4),
                     Triple("设置", Icons.Default.Settings, 2),
                     Triple("日志", Icons.Default.Subject, 3),
                 ).forEach { (label, icon, i) ->
@@ -126,6 +128,7 @@ private fun Root(act: MainActivity) {
                     0 -> SyncScreen(act, app)
                     1 -> CameraScreen(app)
                     2 -> SettingsScreen(act, app)
+                    4 -> RemoteScreen(app)
                     else -> LogScreen(act)
                 }
             }

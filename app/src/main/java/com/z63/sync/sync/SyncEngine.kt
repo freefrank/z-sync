@@ -104,6 +104,15 @@ class SyncEngine(
     val files: StateFlow<List<CamFile>> = _files
 
     @Volatile private var session: CameraSession? = null
+
+    /** The open Wi-Fi session, for remote shooting; null when not connected or still pairing. */
+    val liveSession: CameraSession? get() = session?.takeUnless { it.restricted || it.client.isClosed }
+
+    /** While set (remote screen open), workers start no new downloads, so live view gets the link. */
+    @Volatile var holdTransfers = false
+
+    /** Every camera event, for the remote screen (capture results). */
+    @Volatile var eventTap: ((code: Int, param: Int?) -> Unit)? = null
     private val sessionLost = CompletableDeferredHolder()
     private val hints = Channel<Unit>(Channel.CONFLATED)
     private var pairingAnswer: CompletableDeferred<Boolean>? = null
@@ -530,6 +539,7 @@ class SyncEngine(
 
     private fun onCameraEvent(e: PtpIpClient.Event) {
         logEvent("事件通道", e.code, e.params.toList())
+        eventTap?.invoke(e.code, e.params.firstOrNull())
         when (e.code) {
             Ptp.EC_OBJECT_ADDED, Ptp.EC_NIKON_OBJECT_ADDED_IN_SDRAM, Ptp.EC_STORE_ADDED, Ptp.EC_STORE_REMOVED,
             Ptp.EC_STORAGE_INFO_CHANGED, Ptp.EC_CAPTURE_COMPLETE, Ptp.EC_OBJECT_REMOVED -> {
@@ -575,7 +585,7 @@ class SyncEngine(
             delay(1000)
             if (s.pollEvents) {
                 val evs = runCatching { s.pollNikonEvents() }.getOrDefault(emptyList())
-                evs.forEach { logEvent("轮询", it.first, listOf(it.second)) }
+                evs.forEach { logEvent("轮询", it.first, listOf(it.second)); eventTap?.invoke(it.first, it.second) }
                 evs.filter { it.first in CHANGE_EVENTS }.distinct().forEach { onChangeEvent(it.first, it.second) }
             }
             val idle = _state.value.phase == Phase.WATCHING
@@ -884,6 +894,7 @@ class SyncEngine(
         val workers = (listOf(primary) + extras).map { sess ->
             launch {
                 while (true) {
+                    while (holdTransfers) delay(300)
                     val job = nextJob() ?: break
                     val ok = runCatching { transferOne(sess, job, settings) }
                     val err = ok.exceptionOrNull()

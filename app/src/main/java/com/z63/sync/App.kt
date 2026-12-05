@@ -20,6 +20,7 @@ class App : Application() {
     val identityName: String get() = identity.name
     val ble: NikonBle by lazy { NikonBle(this) }
     val engine: SyncEngine by lazy { SyncEngine(this, settings, history, writer, identity, ble) }
+    val remote: com.z63.sync.sync.Remote by lazy { com.z63.sync.sync.Remote(engine) }
     val bt: com.z63.sync.sync.BtTransfer by lazy {
         com.z63.sync.sync.BtTransfer(
             this, settings, history, writer, ble,

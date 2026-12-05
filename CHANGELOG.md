@@ -2,7 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+- 遥控 tab: live view over Wi-Fi with exposure info, tap to focus, and a shutter button that shoots to the card. New downloads wait while the tab is open.
+
 ### Changed
+- The log worker refuses log uploads larger than 1 MB.
 - In-app update reads this repo's latest GitHub release directly and compares version names; the APK is checked against the SHA-256 digest GitHub lists for it.
 - CI no longer publishes tagged APKs to the update service on the log worker.
 
