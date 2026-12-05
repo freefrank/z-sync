@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.6.0] - 2026-12-05
 
 ### Added
 - 遥控 tab: shutter speed, aperture, ISO (with auto ISO), exposure compensation, white balance and focus mode, picked from the values the camera offers. Settings the current exposure mode locks are greyed out.
