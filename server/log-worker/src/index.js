@@ -11,7 +11,8 @@
 // Release keys start with "rel:", never expire and are left out of /logs.
 
 const TTL = 30 * 24 * 3600;
-const MAX_BODY = 20 * 1024 * 1024;
+const MAX_LOG = 1024 * 1024; // gzip-compressed log upload
+const MAX_BODY = 20 * 1024 * 1024; // APK
 
 function bearer(req) {
   const h = req.headers.get("authorization") || "";
@@ -47,7 +48,7 @@ export default {
       if (!same(bearer(req), env.UPLOAD_TOKEN)) return new Response("unauthorized", { status: 401 });
       const body = await req.arrayBuffer();
       if (body.byteLength === 0) return new Response("empty", { status: 400 });
-      if (body.byteLength > MAX_BODY) return new Response("too large", { status: 413 });
+      if (body.byteLength > MAX_LOG) return new Response("too large", { status: 413 });
       const gz = req.headers.get("content-type") === "application/gzip";
       const p = url.searchParams;
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
