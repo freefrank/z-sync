@@ -3,7 +3,9 @@ package com.z63.sync.sync
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.RectF
+import com.z63.sync.ptp.Control
 import com.z63.sync.ptp.LiveView
+import com.z63.sync.ptp.PropDesc
 import com.z63.sync.ptp.Ptp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -24,13 +26,20 @@ import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Remote shooting over the sync engine's Wi-Fi session: live view, tap-to-focus and release.
+ * Remote shooting over the sync engine's Wi-Fi session: live view, tap-to-focus, shooting
+ * settings, a self-timer and release.
  * Runs only while the remote tab is visible; new downloads wait meanwhile so frames keep coming.
  */
 class Remote(private val engine: SyncEngine) {
     enum class Focus { NONE, BUSY, OK, FAILED }
+
+    /** One shooting setting: the property behind it and whether it can be changed now. */
+    data class Setting(val desc: PropDesc, val enabled: Boolean) {
+        val code get() = desc.code
+    }
 
     data class State(
         val connecting: Boolean = false,
@@ -40,7 +49,13 @@ class Remote(private val engine: SyncEngine) {
         val afBox: RectF? = null,
         val focus: Focus = Focus.NONE,
         val shooting: Boolean = false,
-        val exposure: List<String> = emptyList(),
+        /** Mode, battery and shots left. */
+        val status: List<String> = emptyList(),
+        /** Exposure program (0x500E), null when the camera does not say. */
+        val mode: Int? = null,
+        val controls: Map<Control, Setting> = emptyMap(),
+        /** Seconds left on the self-timer, null when it is not running. */
+        val countdown: Int? = null,
         val message: String? = null,
         val lastShot: String? = null,
     )
@@ -54,7 +69,17 @@ class Remote(private val engine: SyncEngine) {
     private val ctl = Mutex()
     @Volatile private var lv: LiveView? = null
     @Volatile private var last: LiveView.Frame? = null
-    @Volatile private var exposureDirty = true
+    @Volatile private var statusDirty = true
+    /** Re-describe every control on the next frame-loop pass. */
+    @Volatile private var reloadControls = true
+    /** Property codes the camera reported as changed. */
+    private val changed = ConcurrentHashMap.newKeySet<Int>()
+    /** Property code chosen per control for this live view session. */
+    private val chosen = ConcurrentHashMap<Control, Int>()
+    @Volatile private var probed = false
+    private val latest = ConcurrentHashMap<Control, Long>()
+    private val setLock = Mutex()
+    private var timerJob: Job? = null
     /** Set during a release: the frame loop leaves the link to capture() until it returns. */
     @Volatile private var capturing = false
     private var loggedReply = false
@@ -68,6 +93,8 @@ class Remote(private val engine: SyncEngine) {
                 engine.eventTap = ::onEvent
                 loggedReply = false
                 unreadable = 0
+                statusDirty = true
+                reloadControls = true
                 job = scope.launch { run() }
             }
         }
@@ -78,13 +105,16 @@ class Remote(private val engine: SyncEngine) {
             ctl.withLock {
                 val j = job ?: return@withLock
                 job = null
+                timerJob?.cancel()
+                timerJob = null
                 j.cancelAndJoin()
+                capturing = false
                 val v = lv
                 lv = null
                 withContext(NonCancellable) { v?.let { runCatching { it.stop() } } }
                 engine.eventTap = null
                 engine.holdTransfers = false
-                _state.update { it.copy(live = false, connecting = false, frame = null, afBox = null, shooting = false) }
+                _state.update { it.copy(live = false, connecting = false, frame = null, afBox = null, shooting = false, countdown = null) }
             }
         }
     }
@@ -99,6 +129,9 @@ class Remote(private val engine: SyncEngine) {
                 continue
             }
             val v = LiveView(s.client, s.info.operations.toSet())
+            chosen.clear()
+            probed = false
+            reloadControls = true
             if (!v.supported) {
                 _state.update { it.copy(live = false, connecting = false, message = "相机在当前连接方式下不支持实时取景") }
                 delay(3000)
@@ -130,14 +163,24 @@ class Remote(private val engine: SyncEngine) {
     private suspend fun currentCoroutineContextActive() = kotlin.coroutines.coroutineContext.isActive
 
     private suspend fun loop(v: LiveView) {
-        var lastExposure = 0L
+        var lastStatus = 0L
+        var lastControls = 0L
         while (currentCoroutineContextActive()) {
             val now = System.currentTimeMillis()
-            if (exposureDirty || now - lastExposure > 3000) {
-                exposureDirty = false
-                lastExposure = now
-                val e = runCatching { v.exposure() }.getOrNull()
-                if (e != null) _state.update { it.copy(exposure = e) }
+            if (statusDirty || now - lastStatus > 3000) {
+                statusDirty = false
+                lastStatus = now
+                runCatching { readStatus(v) }
+            }
+            if (reloadControls || now - lastControls > 10_000) {
+                reloadControls = false
+                lastControls = now
+                changed.clear()
+                runCatching { loadControls(v) }
+            } else if (changed.isNotEmpty()) {
+                val codes = changed.toList()
+                changed.removeAll(codes.toSet())
+                codes.forEach { code -> chosen.entries.firstOrNull { it.value == code }?.key?.let { c -> runCatching { describe(v, c) } } }
             }
             if (capturing) { delay(100); continue }
             val f = try {
@@ -214,36 +257,159 @@ class Remote(private val engine: SyncEngine) {
         }
     }
 
-    fun shoot() {
+    // ------------------------------------------------------------------ settings
+
+    private fun readStatus(v: LiveView) {
+        val mode = v.prop(Control.DPC_MODE, 2)?.toInt()
+        val items = buildList {
+            mode?.let { add(Control.modeName(it)) }
+            v.prop(0x5001, 1)?.let { add("电量 $it%") }
+            v.prop(0xD1F1, 4)?.let { add("剩 $it 张") }
+        }
+        val old = _state.value.mode
+        _state.update { st ->
+            st.copy(
+                status = items,
+                mode = mode,
+                controls = st.controls.mapValues { (c, s) -> s.copy(enabled = s.desc.writable && c.allowedIn(mode)) },
+            )
+        }
+        if (old != null && mode != old) reloadControls = true
+    }
+
+    /** Picks a property per control (once per session) and describes each. */
+    private fun loadControls(v: LiveView) {
+        if (!probed) {
+            probed = true
+            val listed = engine.liveSession?.info?.props.orEmpty()
+            for (c in Control.entries) {
+                for (code in c.codes) {
+                    if (listed.isNotEmpty() && code !in listed) continue
+                    val d = v.desc(code) ?: continue
+                    chosen[c] = code
+                    LogBook.i(
+                        "remote",
+                        "属性 ${c.label} 0x%04X：类型 %d，%s，形式 %d，%d 个值，当前 %d".format(
+                            code, d.type, if (d.writable) "可写" else "只读", d.form, d.values.size, d.current,
+                        ),
+                    )
+                    break
+                }
+            }
+            if (chosen.isEmpty()) LogBook.w("remote", "相机未提供可读的拍摄参数（列出 ${listed.size} 个属性）")
+        }
+        Control.entries.forEach { describe(v, it) }
+    }
+
+    private fun describe(v: LiveView, c: Control) {
+        val code = chosen[c] ?: return
+        val d = v.desc(code) ?: return
+        if (latest.containsKey(c)) return // a newer value is on its way to the camera
+        _state.update { st ->
+            st.copy(controls = st.controls + (c to Setting(d, d.writable && c.allowedIn(st.mode))))
+        }
+    }
+
+    /** Sets [c] to [value]; quick successive taps collapse into the last one. */
+    fun set(c: Control, value: Long) {
         val v = lv ?: return
-        if (_state.value.shooting) return
-        _state.update { it.copy(shooting = true, message = null) }
-        capturing = true
-        scope.launch {
-            val r = runCatching { v.capture() }
-            capturing = false
-            r.exceptionOrNull()?.let { LogBook.w("remote", "遥控拍摄失败", it) }
-            if (r.isSuccess) LogBook.i("remote", "已遥控拍摄")
+        val s = _state.value.controls[c] ?: return
+        if (!s.enabled) {
+            val mode = _state.value.mode
             _state.update {
                 it.copy(
-                    shooting = false,
-                    message = r.exceptionOrNull()?.message,
-                    lastShot = if (r.isSuccess) "已拍摄 " + SimpleDateFormat("HH:mm:ss", Locale.US).format(Date()) else it.lastShot,
+                    message = if (!s.desc.writable) "相机不允许遥控修改${c.label}"
+                    else "${mode?.let { m -> Control.modeName(m) } ?: "当前"} 档不能修改${c.label}，请转动相机的模式拨盘",
                 )
             }
-            exposureDirty = true
+            return
         }
+        if (value == s.desc.current) return
+        latest[c] = value
+        _state.update {
+            it.copy(controls = it.controls + (c to s.copy(desc = s.desc.copy(current = value))), message = null)
+        }
+        scope.launch {
+            setLock.withLock {
+                val x = latest[c] ?: return@withLock
+                val r = runCatching { v.set(s.desc, x) }
+                latest.remove(c, x)
+                val e = r.exceptionOrNull()
+                if (e == null) LogBook.i("remote", "${c.label} 0x%04X = %d".format(s.code, x))
+                else LogBook.w("remote", "${c.label} 0x%04X = %d 失败：${e.message}".format(s.code, x))
+                if (e != null) _state.update { it.copy(message = "${c.label}：${e.message}") }
+                runCatching {
+                    describe(v, c)
+                    // Auto ISO can change the ISO list; read it again too.
+                    if (c == Control.AUTO_ISO) describe(v, Control.ISO)
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ release
+
+    /**
+     * Shutter button: releases after [seconds] (0 = at once). Pressed again during the
+     * countdown, it cancels the timer.
+     */
+    fun shoot(seconds: Int = 0) {
+        val st = _state.value
+        if (st.countdown != null) {
+            timerJob?.cancel()
+            timerJob = null
+            _state.update { it.copy(countdown = null, message = "已取消定时") }
+            return
+        }
+        if (lv == null || st.shooting) return
+        timerJob = scope.launch {
+            try {
+                for (left in seconds downTo 1) {
+                    _state.update { it.copy(countdown = left, message = null) }
+                    delay(1000)
+                }
+            } finally {
+                _state.update { it.copy(countdown = null) }
+            }
+            release()
+        }
+    }
+
+    private fun release() {
+        val v = lv ?: return
+        _state.update { it.copy(shooting = true, message = null) }
+        capturing = true
+        val r = try {
+            runCatching { v.capture() }
+        } finally {
+            capturing = false
+        }
+        r.exceptionOrNull()?.let { LogBook.w("remote", "遥控拍摄失败", it) }
+        if (r.isSuccess) LogBook.i("remote", "已遥控拍摄")
+        _state.update {
+            it.copy(
+                shooting = false,
+                message = r.exceptionOrNull()?.message,
+                lastShot = if (r.isSuccess) "已拍摄 " + SimpleDateFormat("HH:mm:ss", Locale.US).format(Date()) else it.lastShot,
+            )
+        }
+        statusDirty = true
     }
 
     private fun onEvent(code: Int, param: Int?) {
         when (code) {
-            0x4006 -> if (param in WATCHED) exposureDirty = true
-            Ptp.EC_CAPTURE_COMPLETE, EC_CAPTURE_COMPLETE_SDRAM -> exposureDirty = true
+            Ptp.EC_DEVICE_PROP_CHANGED -> when (param) {
+                Control.DPC_MODE -> { statusDirty = true; reloadControls = true }
+                in STATUS -> statusDirty = true
+                null -> reloadControls = true
+                else -> changed += param!!
+            }
+            Ptp.EC_CAPTURE_COMPLETE, EC_CAPTURE_COMPLETE_SDRAM -> statusDirty = true
         }
     }
 
     private companion object {
         const val EC_CAPTURE_COMPLETE_SDRAM = 0xC102
-        val WATCHED = setOf(0x500E, 0xD100, 0x500D, 0x5007, 0x500F, 0x5010, 0x5001, 0xD1F1)
+        val STATUS = setOf(0x5001, 0xD1F1)
     }
 }

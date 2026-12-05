@@ -170,6 +170,33 @@ class LiveView(private val client: PtpIpClient, private val ops: Set<Int>) {
         return v
     }
 
+    /** GetDevicePropDesc, or null when the camera refuses it or the property is not a number. */
+    fun desc(code: Int): PropDesc? {
+        val (r, d) = client.transact(Ptp.OC_GET_DEVICE_PROP_DESC, intArrayOf(code))
+        if (!r.ok() || d == null) return null
+        return runCatching { PropDesc.parse(d) }.getOrNull()?.takeIf { it.code == code }
+    }
+
+    /** SetDevicePropValue with the size [d] declares; retries briefly while the camera is busy. */
+    fun set(d: PropDesc, value: Long) {
+        val data = PropDesc.encode(d.type, value)
+        var r = client.transact(Ptp.OC_SET_DEVICE_PROP_VALUE, intArrayOf(d.code), dataOut = data).first
+        var n = 0
+        while (r.code == Ptp.RC_DEVICE_BUSY && n++ < 25) {
+            Thread.sleep(40)
+            r = client.transact(Ptp.OC_SET_DEVICE_PROP_VALUE, intArrayOf(d.code), dataOut = data).first
+        }
+        if (!r.ok()) throw Refused(r.code, setError(r.code))
+    }
+
+    private fun setError(code: Int): String = when (code) {
+        Ptp.RC_DEVICE_BUSY -> "相机正忙"
+        RC_INVALID_PROP_VALUE -> "相机不接受这个值"
+        Ptp.RC_ACCESS_DENIED, RC_INVALID_STATUS -> "相机当前状态不允许修改"
+        RC_PROP_NOT_SUPPORTED -> "相机不支持修改此项"
+        else -> "相机拒绝修改"
+    } + "（${Ptp.opName(code)}）"
+
     /** Short exposure summary: mode, shutter, aperture, ISO, compensation, battery, shots left. */
     fun exposure(): List<String> = buildList {
         prop(0x500E, 2)?.let { add(MODES[it.toInt()] ?: "") }
@@ -196,6 +223,8 @@ class LiveView(private val client: PtpIpClient, private val ops: Set<Int>) {
         const val DPC_PROHIBIT = 0xD1A4
 
         const val RC_PARAMETER_NOT_SUPPORTED = 0x2006
+        const val RC_PROP_NOT_SUPPORTED = 0x200A
+        const val RC_INVALID_PROP_VALUE = 0x201C
         const val RC_OUT_OF_FOCUS = 0xA002
         const val RC_INVALID_STATUS = 0xA004
         const val RC_NOT_LIVE_VIEW = 0xA00B

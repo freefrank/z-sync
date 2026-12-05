@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- 遥控 tab: shutter speed, aperture, ISO (with auto ISO), exposure compensation, white balance and focus mode, picked from the values the camera offers. Settings the current exposure mode locks are greyed out.
+- 遥控 tab: self-timer of 2, 3, 5 or 10 seconds, cancelled by pressing the shutter button again or leaving the tab.
+- 遥控 tab: rule-of-thirds or golden-ratio grid over live view.
+
 ## [0.5.0] - 2026-12-05
 
 ### Added

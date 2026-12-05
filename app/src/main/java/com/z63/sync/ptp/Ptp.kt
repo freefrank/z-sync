@@ -40,6 +40,7 @@ object Ptp {
     const val OC_GET_OBJECT_INFO = 0x1008
     const val OC_GET_OBJECT = 0x1009
     const val OC_GET_THUMB = 0x100A
+    const val OC_GET_DEVICE_PROP_DESC = 0x1014
     const val OC_GET_DEVICE_PROP_VALUE = 0x1015
     const val OC_GET_PARTIAL_OBJECT = 0x101B
 
@@ -79,6 +80,7 @@ object Ptp {
     const val EC_OBJECT_REMOVED = 0x4003
     const val EC_STORE_ADDED = 0x4004
     const val EC_STORE_REMOVED = 0x4005
+    const val EC_DEVICE_PROP_CHANGED = 0x4006
     const val EC_DEVICE_INFO_CHANGED = 0x4008
     const val EC_STORAGE_INFO_CHANGED = 0x400C
     const val EC_CAPTURE_COMPLETE = 0x400D
@@ -157,6 +159,8 @@ data class DeviceInfo(
     val model: String,
     val deviceVersion: String,
     val serial: String,
+    /** Device properties the camera lists (Nikon includes its vendor properties here). */
+    val props: Set<Int> = emptySet(),
 ) {
     companion object {
         fun parse(d: ByteArray): DeviceInfo {
@@ -168,14 +172,14 @@ data class DeviceInfo(
             r.u16() // functional mode
             val ops = r.u16Array().toSet()
             val evs = r.u16Array().toSet()
-            r.u16Array() // device props
+            val props = r.u16Array().toSet()
             r.u16Array() // capture formats
             r.u16Array() // image formats
             val manu = r.str()
             val model = r.str()
             val ver = r.str()
             val serial = r.str()
-            return DeviceInfo(std, vid, vdesc, ops, evs, manu, model, ver, serial)
+            return DeviceInfo(std, vid, vdesc, ops, evs, manu, model, ver, serial, props)
         }
     }
 }

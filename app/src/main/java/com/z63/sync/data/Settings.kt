@@ -61,6 +61,9 @@ const val PICK_PENDING = "pending"
 /** What the camera sends over Bluetooth while it is off. */
 enum class BtImageSize { PREVIEW, ORIGINAL }
 
+/** Composition guide over the remote tab's live view. */
+enum class GridStyle(val label: String) { NONE("关"), THIRDS("三分线"), GOLDEN("黄金比例") }
+
 /** Which photos a sync run should consider. */
 enum class SyncScope { NEW_ONLY, ALL }
 
@@ -100,6 +103,9 @@ data class AppSettings(
     /** Receive pictures over Bluetooth after the camera is switched off ("upload while off"). */
     val btBackground: Boolean = false,
     val btSize: BtImageSize = BtImageSize.PREVIEW,
+    val remoteGrid: GridStyle = GridStyle.NONE,
+    /** Self-timer of the remote tab's shutter button, in seconds (0 = off). */
+    val remoteTimer: Int = 0,
 )
 
 private val Context.store: DataStore<Preferences> by preferencesDataStore(name = "settings")
@@ -128,6 +134,8 @@ class SettingsRepo(private val ctx: Context) {
         val logAuto = booleanPreferencesKey("log_auto")
         val btBackground = booleanPreferencesKey("bt_background")
         val btSize = stringPreferencesKey("bt_size")
+        val remoteGrid = stringPreferencesKey("remote_grid")
+        val remoteTimer = intPreferencesKey("remote_timer")
     }
 
     val flow: Flow<AppSettings> = ctx.store.data.map { parse(it) }
@@ -164,6 +172,8 @@ class SettingsRepo(private val ctx: Context) {
             logAutoUpload = p[K.logAuto] ?: d.logAutoUpload,
             btBackground = p[K.btBackground] ?: d.btBackground,
             btSize = p[K.btSize]?.let { runCatching { BtImageSize.valueOf(it) }.getOrNull() } ?: d.btSize,
+            remoteGrid = p[K.remoteGrid]?.let { runCatching { GridStyle.valueOf(it) }.getOrNull() } ?: d.remoteGrid,
+            remoteTimer = (p[K.remoteTimer] ?: d.remoteTimer).coerceIn(0, 30),
         )
     }
 
@@ -198,6 +208,8 @@ class SettingsRepo(private val ctx: Context) {
             p[K.logAuto] = n.logAutoUpload
             p[K.btBackground] = n.btBackground
             p[K.btSize] = n.btSize.name
+            p[K.remoteGrid] = n.remoteGrid.name
+            p[K.remoteTimer] = n.remoteTimer.coerceIn(0, 30)
         }
     }
 }
