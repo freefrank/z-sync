@@ -1,6 +1,7 @@
 package com.z63.sync
 
 import com.z63.sync.sync.Box
+import com.z63.sync.sync.Fit
 import com.z63.sync.sync.Guides
 import com.z63.sync.sync.Turn
 import org.junit.Assert.assertEquals
@@ -40,5 +41,14 @@ class ViewGeometryTest {
                 if (portrait) near(1f, first.right - first.left) else near(1f, first.bottom - first.top)
             }
         }
+    }
+
+    @Test fun liftClearsTheOpenPanel() {
+        // 360 × 468 dp box, 150 dp panel: a 3:2 picture is 240 tall with 114 below it.
+        near(36f, Fit.lift(360f, 468f, 1.5f, 150f))
+        near(0f, Fit.lift(360f, 468f, 2f / 3f, 150f))
+        near(0f, Fit.lift(360f, 468f, 1.5f, 100f))
+        // A panel taller than the room raises the picture only to the top.
+        near(114f, Fit.lift(360f, 468f, 1.5f, 400f))
     }
 }

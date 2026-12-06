@@ -364,8 +364,27 @@ class NikonBle(private val ctx: Context) {
         }
     }
 
-    /** Connects, enables notifications in SnapBridge's order and runs the LSS challenge. */
+    /**
+     * Connects, enables notifications in SnapBridge's order and runs the LSS challenge.
+     * A camera in deep sleep drops the first connection while it wakes, so connecting is retried.
+     */
     suspend fun open(device: BluetoothDevice): Link {
+        for (attempt in 1..CONNECT_TRIES) {
+            try {
+                return openOnce(device)
+            } catch (e: GattUnavailable) {
+                LogBook.w("ble", "蓝牙连接第 $attempt 次失败（${e.detail}）")
+                if (attempt == CONNECT_TRIES) throw e
+                delay(2_000)
+            }
+        }
+        error("unreachable")
+    }
+
+    private class GattUnavailable(val detail: String) : java.io.IOException("无法连接相机蓝牙服务")
+
+    private suspend fun openOnce(device: BluetoothDevice): Link {
+        var why = "超时"
         val ops = Channel<Pair<Int, ByteArray?>>(Channel.UNLIMITED)
         val notes = Channel<Pair<UUID, ByteArray>>(Channel.UNLIMITED)
         val ready = CompletableDeferred<Boolean>()
@@ -375,6 +394,7 @@ class NikonBle(private val ctx: Context) {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     g.discoverServices()
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    if (!ready.isCompleted) why = "断开，状态 $status"
                     ready.complete(false)
                     gone.complete(Unit)
                     ops.trySend(-1 to null)
@@ -382,6 +402,8 @@ class NikonBle(private val ctx: Context) {
             }
 
             override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+                if (status != BluetoothGatt.GATT_SUCCESS) why = "读取服务失败，状态 $status"
+                else if (g.getService(SERVICE) == null) why = "没有尼康服务"
                 ready.complete(status == BluetoothGatt.GATT_SUCCESS && g.getService(SERVICE) != null)
             }
 
@@ -416,8 +438,9 @@ class NikonBle(private val ctx: Context) {
         val g = device.connectGatt(ctx, false, cb, BluetoothDevice.TRANSPORT_LE)
         val ok = withTimeoutOrNull(30_000) { ready.await() } ?: false
         if (!ok) {
+            runCatching { g.disconnect() }
             runCatching { g.close() }
-            throw java.io.IOException("无法连接相机蓝牙服务")
+            throw GattUnavailable(why)
         }
         val link = Link(g, ops, notes, gone)
         try {
@@ -586,6 +609,7 @@ class NikonBle(private val ctx: Context) {
 
     companion object {
         private const val PACE_MS = 500L
+        private const val CONNECT_TRIES = 3
         private const val BASE = "-3dd4-4255-8d62-6dc7b9bd5561"
         private fun nikon(short: String): UUID = UUID.fromString("0000$short$BASE")
 

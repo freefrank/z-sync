@@ -159,7 +159,7 @@ enum class Control(val label: String, val codes: List<Int>) {
         private val WB_NAMES = mapOf(
             1 to "手动", 2 to "自动", 4 to "晴天", 5 to "荧光灯", 6 to "白炽灯", 7 to "闪光灯",
             0x8010 to "阴天", 0x8011 to "背阴", 0x8012 to "色温", 0x8013 to "手动预设", 0x8014 to "关",
-            0x8015 to "闪光灯", 0x8016 to "自然光自动",
+            0x8015 to "闪光灯", 0x8016 to "自然光",
         )
 
         private val FOCUS_NAMES = mapOf(
