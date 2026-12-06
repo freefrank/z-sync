@@ -14,7 +14,7 @@ Z Sync copies photos from a Nikon Z camera (developed for the Z6III) to an Andro
 | Remote tab: live view, shutter, tap to focus, setting the aperture | Verified on a Nikon Z6III |
 | Remote tab: other shooting settings, self-timer, grid, portrait turn | Tested against a simulated camera only |
 
-If something fails with your body or firmware, export the log (Log tab) and open an issue.
+If something fails with your body or firmware, export the log (Settings → 日志与记录 → 查看日志) and open an issue.
 
 ## Features
 
@@ -116,7 +116,7 @@ Download the APK from [Releases](../../releases). Requires Android 10 (API 29) o
 
 `server/log-worker` is a small Cloudflare Worker with KV storage. It does two jobs:
 
-1. **Log upload.** The Log tab uploads the log on request, and the app uploads on its own after a connection error (at most every 10 minutes) and after a crash. Logs are kept 30 days. Turn automatic upload off in Settings.
+1. **Log upload.** Settings → 日志与记录 uploads the log on request, and the app uploads on its own after a connection error (at most every 10 minutes) and after a crash. Logs are kept 30 days. Turn automatic upload off in Settings.
 2. **Update service for 0.4.0.** 0.4.0 checks this worker for updates; later versions read GitHub releases directly. To offer a release to 0.4.0, publish it from your machine with `scripts/publish-update.sh vX.Y.Z` (needs `gh` and `publishToken` in `~/.android/zsync-release.properties`).
 
 | Method and path | Token | Purpose |

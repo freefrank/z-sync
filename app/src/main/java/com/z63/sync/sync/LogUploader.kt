@@ -20,7 +20,7 @@ import java.util.zip.GZIPOutputStream
 
 /**
  * Sends the log to the receiver in `server/log-worker` (a Cloudflare Worker). Manual from the
- * Log tab, automatic after connection errors (at most every 10 minutes) and after a crash.
+ * Settings → 日志与记录, automatic after connection errors (at most every 10 minutes) and after a crash.
  */
 object LogUploader {
     private const val AUTO_GAP_MS = 10 * 60_000L

@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+- The 日志 tab is gone from the bottom bar: the log opens from 设置 → 日志与记录 (查看日志), which also has 上传日志.
+
 ## [0.8.1] - 2026-12-06
 
 ### Fixed

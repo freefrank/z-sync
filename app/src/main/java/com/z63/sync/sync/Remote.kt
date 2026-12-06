@@ -262,7 +262,7 @@ class Remote(private val engine: SyncEngine) {
             if (f.jpegOffset < 0 || !show(f)) {
                 if (++unreadable == 10) {
                     LogBook.w("remote", "连续 10 帧无法解码，取景格式未识别")
-                    _state.update { it.copy(problem = "看不懂相机发来的取景画面（已记入日志，请在“日志”页上传）") }
+                    _state.update { it.copy(problem = "看不懂相机发来的取景画面（已记入日志，请在“设置 → 日志与记录”上传）") }
                 }
                 delay(200)
                 continue
