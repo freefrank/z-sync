@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.9.2] - 2026-12-06
+
+### Changed
+- 遥控 tab: the bottom row has three buttons: 构图线, shutter, 定时. 构图线 opens a menu with off, thirds and a golden spiral into each corner. 旋转 is an icon at the top right. The row is 20 dp lower.
+- 遥控 tab: active buttons show a yellow icon and label.
+- 遥控 tab: landscape live view is centred; an open setting panel moves it up only as far as needed.
+- White balance 0x8016 is called 自然光.
+
+### Fixed
+- Bluetooth: a camera in deep sleep refuses the first connection while it wakes. The app now tries again, up to three times. The log records why each attempt failed.
+
 ## [0.9.1] - 2026-12-06
 
 ### Fixed
