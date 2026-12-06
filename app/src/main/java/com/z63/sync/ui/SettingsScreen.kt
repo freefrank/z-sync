@@ -3,6 +3,8 @@ package com.z63.sync.ui
 import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -33,6 +35,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,6 +51,7 @@ import com.z63.sync.data.AppSettings
 import com.z63.sync.data.Destination
 import com.z63.sync.data.Pick
 import com.z63.sync.data.SyncScope
+import com.z63.sync.sync.LogUploader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -59,6 +63,14 @@ fun SettingsScreen(act: MainActivity, app: App) {
     val scope = rememberCoroutineScope()
     fun upd(f: (AppSettings) -> AppSettings) = scope.launch { app.settings.update(f) }
     var confirmClear by remember { mutableStateOf(false) }
+    var showLog by rememberSaveable { mutableStateOf(false) }
+    // Declared before the log page can return early, so coming back keeps the scroll position.
+    val scroll = rememberScrollState()
+    if (showLog) {
+        BackHandler { showLog = false }
+        LogScreen(act) { showLog = false }
+        return
+    }
     var historyCount by remember { mutableStateOf(0L) }
     LaunchedEffect(confirmClear) { historyCount = withContext(Dispatchers.IO) { app.history.count() } }
 
@@ -73,7 +85,7 @@ fun SettingsScreen(act: MainActivity, app: App) {
     }
 
     Column(
-        Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
+        Modifier.verticalScroll(scroll).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Section("自动同步哪些文件")
@@ -190,9 +202,20 @@ fun SettingsScreen(act: MainActivity, app: App) {
         Section("版本")
         VersionRow()
 
-        Section("记录")
+        Section("日志与记录")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { showLog = true }) { Text("查看日志") }
+            if (LogUploader.configured) {
+                TextButton(onClick = {
+                    scope.launch {
+                        val r = LogUploader.upload("manual")
+                        Toast.makeText(act, r.fold({ "日志已上传" }, { "上传失败：${it.message}" }), Toast.LENGTH_LONG).show()
+                    }
+                }) { Text("上传日志") }
+            }
+        }
         Toggle("出错或闪退后自动上传日志", s.logAutoUpload) { v -> upd { it.copy(logAutoUpload = v) } }
-        Hint("日志发到开发者的服务器，用来排查连接问题。也可以在“日志”页手动上传。")
+        Hint("日志发到开发者的服务器，用来排查连接问题。")
         Text("已记录 $historyCount 个已传文件", style = MaterialTheme.typography.bodySmall)
         TextButton(onClick = { confirmClear = true }) { Text("清除传输记录") }
         if (confirmClear) {

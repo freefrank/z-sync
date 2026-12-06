@@ -10,6 +10,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -19,6 +23,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -34,7 +39,7 @@ import java.util.Date
 import java.util.Locale
 
 @Composable
-fun LogScreen(act: MainActivity) {
+fun LogScreen(act: MainActivity, onBack: () -> Unit) {
     val lines by LogBook.lines.collectAsState()
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -55,6 +60,10 @@ fun LogScreen(act: MainActivity) {
     }
     LaunchedEffect(lines.size) { if (lines.isNotEmpty()) list.scrollToItem(lines.size - 1) }
     Column(Modifier.fillMaxSize()) {
+        Row(Modifier.padding(start = 4.dp, end = 12.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回设置") }
+            Text("日志", style = MaterialTheme.typography.titleMedium)
+        }
         Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
             OutlinedButton(onClick = {
                 val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())

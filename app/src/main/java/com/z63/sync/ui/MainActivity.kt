@@ -20,7 +20,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Camera
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Subject
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.Icon
@@ -137,7 +136,6 @@ private fun Root(act: MainActivity) {
                     Triple("相机", Icons.Default.CameraAlt, 1),
                     Triple("遥控", Icons.Default.Camera, 4),
                     Triple("设置", Icons.Default.Settings, 2),
-                    Triple("日志", Icons.Default.Subject, 3),
                 ).forEach { (label, icon, i) ->
                     NavigationBarItem(
                         selected = tab == i, onClick = { tab = i },
@@ -153,9 +151,8 @@ private fun Root(act: MainActivity) {
                 when (tab) {
                     0 -> SyncScreen(act, app)
                     1 -> CameraScreen(app)
-                    2 -> SettingsScreen(act, app)
                     4 -> RemoteScreen(app) { tab = 0 }
-                    else -> LogScreen(act)
+                    else -> SettingsScreen(act, app)
                 }
             }
         }
