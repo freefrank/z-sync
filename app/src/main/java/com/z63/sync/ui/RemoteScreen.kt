@@ -125,6 +125,7 @@ import com.z63.sync.data.GridStyle
 import com.z63.sync.ptp.Control
 import com.z63.sync.sync.Guides
 import com.z63.sync.sync.Remote
+import com.z63.sync.sync.SyncState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -145,6 +146,7 @@ private val MenuBg = Color(0xFF222222)
 fun RemoteScreen(app: App, onConnect: () -> Unit) {
     val remote = app.remote
     val st by remote.state.collectAsState()
+    val sync by app.engine.state.collectAsState()
     val prefs by app.settings.flow.collectAsState(initial = AppSettings())
     val scope = rememberCoroutineScope()
     fun upd(f: (AppSettings) -> AppSettings) = scope.launch { app.settings.update(f) }
@@ -173,15 +175,17 @@ fun RemoteScreen(app: App, onConnect: () -> Unit) {
         delay(3200)
         remote.dismiss(id)
     }
-    // A flash over the picture and a tap on the hand when the shutter goes.
+    // A flash over the picture and a tap on the hand once the camera has taken the release;
+    // a refused press gets neither, only the reason by the shutter.
     val blink = remember { Animatable(0f) }
-    LaunchedEffect(st.shooting) {
-        if (st.shooting) {
+    var seenShot by remember { mutableStateOf(st.shotId) }
+    LaunchedEffect(st.shotId) {
+        if (st.shotId != seenShot) {
+            seenShot = st.shotId
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             blink.snapTo(0.75f)
+            blink.animateTo(0f, tween(220))
         }
-        // Also runs when shooting ends first, so the flash never stays half-drawn.
-        blink.animateTo(0f, tween(220))
     }
     val shown = open?.takeIf { it in st.controls }
 
@@ -189,8 +193,8 @@ fun RemoteScreen(app: App, onConnect: () -> Unit) {
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
             val boxAspect = maxWidth / maxHeight
             when {
-                st.offline -> Offline(onConnect)
-                st.problem != null && !st.live -> Problem(st.problem!!)
+                st.offline -> Offline(sync, onConnect)
+                st.problem != null && !st.live -> Problem(st.problem!!, waiting = !st.unsupported)
                 // Top-aligned, so the room left under a landscape picture holds the dial.
                 else -> Picture(remote, prefs, boxAspect, blink.value, Modifier.align(Alignment.TopCenter)) { open = null }
             }
@@ -205,10 +209,15 @@ fun RemoteScreen(app: App, onConnect: () -> Unit) {
             if (!st.offline) Readings(st, Modifier.align(Alignment.TopStart))
             if (st.live && st.problem != null) {
                 Pill(st.problem!!, Modifier.align(Alignment.TopCenter).padding(top = 48.dp))
+            } else if (st.live && sync.queued > 0) {
+                // Downloads wait while this tab holds the link; say so instead of looking stuck.
+                Pill("还有 ${sync.queued} 个文件待传，离开遥控页后继续", Modifier.align(Alignment.TopCenter).padding(top = 48.dp))
             }
             CountdownNumber(st.countdown)
             var lastNotice by remember { mutableStateOf("") }
-            st.notice?.text?.let { lastNotice = it }
+            // A refused shot stays until the next press; short notices take the slot meanwhile.
+            val bottomText = st.notice?.text ?: st.shotProblem
+            bottomText?.let { lastNotice = it }
             // The value panel floats over the bottom, so the picture never jumps.
             var lastShown by remember { mutableStateOf(Control.EV) }
             shown?.let { lastShown = it }
@@ -231,11 +240,11 @@ fun RemoteScreen(app: App, onConnect: () -> Unit) {
                 tween(220), label = "noticeLift",
             )
             androidx.compose.animation.AnimatedVisibility(
-                visible = st.notice != null,
+                visible = bottomText != null,
                 modifier = Modifier.align(Alignment.BottomCenter).padding(start = 12.dp, end = 12.dp, bottom = noticeLift),
                 enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { it / 2 },
                 exit = fadeOut(tween(250)),
-            ) { Pill(lastNotice) }
+            ) { Pill(lastNotice, warn = st.notice == null && st.shotProblem != null) }
         }
         ControlRow(
             st, shown,
@@ -391,36 +400,46 @@ private fun CountdownNumber(n: Int?) {
 }
 
 @Composable
-private fun Offline(onConnect: () -> Unit) {
+private fun Offline(sync: SyncState, onConnect: () -> Unit) {
     Column(Modifier.padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        if (sync.running) {
+            // Already trying: show how it goes rather than a button that does nothing new.
+            CircularProgressIndicator(color = Accent)
+            Spacer(Modifier.height(16.dp))
+            Text("正在连接相机…", color = Color.White, style = MaterialTheme.typography.titleLarge)
+            Spacer(Modifier.height(8.dp))
+            Text(sync.problem ?: sync.message, color = Dim, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
+            return@Column
+        }
         Icon(Icons.Default.WifiOff, null, Modifier.size(56.dp), tint = Dim)
         Spacer(Modifier.height(16.dp))
         Text("还没连上相机", color = Color.White, style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(8.dp))
         Text(
-            "先在“同步”页通过 Wi-Fi 连上相机，这里就会出现相机看到的画面。",
+            "连上相机的 Wi-Fi 后，这里会出现相机看到的画面。",
             color = Dim, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium,
         )
         Spacer(Modifier.height(20.dp))
         Button(onClick = onConnect, colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Color.Black)) {
-            Text("去连接相机")
+            Text("开始同步并连接相机")
         }
     }
 }
 
 @Composable
-private fun Problem(text: String) {
+private fun Problem(text: String, waiting: Boolean) {
     Column(Modifier.padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        CircularProgressIndicator(color = Dim, strokeWidth = 2.dp, modifier = Modifier.size(28.dp))
+        if (waiting) CircularProgressIndicator(color = Dim, strokeWidth = 2.dp, modifier = Modifier.size(28.dp))
+        else Icon(Icons.Default.WifiOff, null, Modifier.size(40.dp), tint = Dim)
         Spacer(Modifier.height(16.dp))
         Text(text, color = Color.White, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyLarge)
     }
 }
 
 @Composable
-private fun Pill(text: String, modifier: Modifier = Modifier) {
+private fun Pill(text: String, modifier: Modifier = Modifier, warn: Boolean = false) {
     Text(
-        text, modifier.background(Color(0xCC1C1C1C), RoundedCornerShape(20.dp)).padding(horizontal = 14.dp, vertical = 8.dp),
+        text, modifier.background(if (warn) Color(0xE6B3261E) else Color(0xCC1C1C1C), RoundedCornerShape(20.dp)).padding(horizontal = 14.dp, vertical = 8.dp),
         color = Color.White, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center,
     )
 }

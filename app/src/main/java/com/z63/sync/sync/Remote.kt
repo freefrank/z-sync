@@ -75,6 +75,12 @@ class Remote(private val engine: SyncEngine) {
         val lastShot: String? = null,
         /** Clockwise turn of the shown picture, in degrees. */
         val turn: Int = 0,
+        /** Live view cannot work over this link at all; nothing to wait for. */
+        val unsupported: Boolean = false,
+        /** Counts releases the camera accepted, for the flash and the tap on the hand. */
+        val shotId: Long = 0,
+        /** Why the last press took no picture; stays until the next press or a change of mode. */
+        val shotProblem: String? = null,
     ) {
         val autoIso: Boolean get() = controls[Control.AUTO_ISO]?.desc?.current?.let { it != 0L } == true
     }
@@ -147,7 +153,7 @@ class Remote(private val engine: SyncEngine) {
                 engine.holdTransfers = false
                 _view.value = View()
                 _state.update {
-                    it.copy(live = false, connecting = false, shooting = false, countdown = null, controls = emptyMap())
+                    it.copy(live = false, connecting = false, shooting = false, countdown = null, controls = emptyMap(), shotProblem = null)
                 }
             }
         }
@@ -168,7 +174,7 @@ class Remote(private val engine: SyncEngine) {
             if (s == null) {
                 lv = null
                 _view.value = View()
-                _state.update { it.copy(live = false, connecting = false, offline = true, problem = null, controls = emptyMap()) }
+                _state.update { it.copy(live = false, connecting = false, offline = true, problem = null, unsupported = false, controls = emptyMap()) }
                 delay(1000)
                 continue
             }
@@ -179,11 +185,13 @@ class Remote(private val engine: SyncEngine) {
             orientationSupported = true
             orientationRaw = null
             if (!v.supported) {
-                _state.update { it.copy(live = false, connecting = false, offline = false, problem = "相机在当前连接方式下不支持实时取景") }
+                _state.update {
+                    it.copy(live = false, connecting = false, offline = false, unsupported = true, problem = "相机在这种连接方式下不提供实时画面。照片同步不受影响；要遥控拍摄，请换用相机热点或同一局域网连接。")
+                }
                 delay(3000)
                 continue
             }
-            _state.update { it.copy(connecting = true, offline = false, problem = null) }
+            _state.update { it.copy(connecting = true, offline = false, problem = null, unsupported = false) }
             try {
                 v.start()
                 lv = v
@@ -252,7 +260,11 @@ class Remote(private val engine: SyncEngine) {
                 throw e
             }
             if (f == null) { delay(60); continue }
-            if (f.wholeW > 0) { frameW = f.wholeW; frameH = f.wholeH }
+            if (f.wholeW > 0 && (f.wholeW != frameW || f.wholeH != frameH)) {
+                // Photo/video switch changes the frame: an old refusal no longer applies.
+                if (frameW > 0) _state.update { it.copy(shotProblem = null) }
+                frameW = f.wholeW; frameH = f.wholeH
+            }
             if (!loggedReply) {
                 loggedReply = true
                 val head = f.data.copyOfRange(0, minOf(f.data.size, if (f.jpegOffset > 0) minOf(f.jpegOffset, 96) else 96))
@@ -528,8 +540,8 @@ class Remote(private val engine: SyncEngine) {
         if (lv == null || st.shooting) return
         // Mark the state now, so a quick second tap cancels instead of starting another job.
         _state.update {
-            if (seconds > 0) it.copy(countdown = seconds, countdownTotal = seconds, notice = null)
-            else it.copy(shooting = true, notice = null)
+            if (seconds > 0) it.copy(countdown = seconds, countdownTotal = seconds, notice = null, shotProblem = null)
+            else it.copy(shooting = true, notice = null, shotProblem = null)
         }
         timerJob = scope.launch {
             try {
@@ -552,7 +564,7 @@ class Remote(private val engine: SyncEngine) {
         _state.update { it.copy(shooting = true) }
         capturing = true
         val r = try {
-            runCatching { v.capture() }
+            runCatching { v.capture { _state.update { it.copy(shotId = it.shotId + 1) } } }
         } finally {
             capturing = false
         }
@@ -564,7 +576,7 @@ class Remote(private val engine: SyncEngine) {
                 lastShot = if (r.isSuccess) "已拍摄 " + SimpleDateFormat("HH:mm:ss", Locale.US).format(Date()) else it.lastShot,
             )
         }
-        r.exceptionOrNull()?.let { notify(refusalHint(it, frameW, frameH)) }
+        r.exceptionOrNull()?.let { e -> _state.update { it.copy(shotProblem = "没拍到。" + refusalHint(e, frameW, frameH)) } }
         statusDirty = true
     }
 
@@ -598,6 +610,6 @@ class Remote(private val engine: SyncEngine) {
 internal fun refusalHint(e: Throwable, frameW: Int, frameH: Int): String? {
     val wide = frameW > 0 && frameH > 0 && frameW * 100 / frameH in 170..185
     return if (e is LiveView.Refused && e.code == Ptp.RC_ACCESS_DENIED && wide) {
-        "相机拒绝拍摄：画面是 16:9，相机可能在视频档，请拨到拍照档"
+        "相机可能在视频档（画面是 16:9），请拨到拍照档后再按"
     } else e.message
 }
