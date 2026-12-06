@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.9.0] - 2026-12-06
 
 ### Added
 - 同步 tab: a failed connection shows the reason, the number of failed attempts, the time to the next retry and 上传日志.
