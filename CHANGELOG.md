@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.9.1] - 2026-12-06
 
 ### Fixed
 - Bluetooth mode: an awake camera is no longer taken for one that is off with pictures pending. The app asks for Wi-Fi instead of waiting on Bluetooth receive, and Bluetooth receive starts only when the camera has pictures waiting.
