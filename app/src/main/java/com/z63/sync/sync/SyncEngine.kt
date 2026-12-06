@@ -384,6 +384,13 @@ class SyncEngine(
     /** Next BLE-mode attempt follows a user action: scan at full power. */
     @Volatile private var eager = true
     private var bleYields = 0
+    /**
+     * BLE mode: the phone was still on the camera's hotspot (say, from an earlier hotspot-mode
+     * session) and the camera kept closing the PTP/IP connection, as it does until it is asked
+     * for Wi-Fi over Bluetooth. Until a session opens, go the Bluetooth way instead.
+     */
+    private var skipBleShortcut = false
+    private var viaBleShortcut = false
     /** BLE-mode wait between attempts while the camera is away; grows to 15 minutes. */
     private var bleAwayWait = 60_000L
     /** A session was opened since the user started syncing; later losses mean the camera left. */
@@ -435,8 +442,10 @@ class SyncEngine(
         LinkMode.BLE -> {
             // Over BLE the camera turns its Wi-Fi access point on and hands us the credentials
             // (encrypted with the LSS session key); originals then go over that hotspot.
-            link.findWifiOrNull()?.let {
+            viaBleShortcut = false
+            if (!skipBleShortcut) link.findWifiOrNull()?.let {
                 LogBook.i("engine", "蓝牙模式：手机已连着相机热点，直接用 Wi-Fi")
+                viaBleShortcut = true
                 return it
             }
             if (ble.saved() == null) throw java.io.IOException("请先在设置里完成蓝牙配对")
@@ -477,11 +486,20 @@ class SyncEngine(
         val lost = CompletableDeferred<Throwable?>()
         sessionLost.set(lost)
         val (guid, name) = idFor(settings.mode)
-        val s = CameraSession.open(
-            ep.host, ep.socketFactory, guid, name,
-            onEvent = ::onCameraEvent,
-            onClosed = { lost.complete(it) },
-        )
+        val s = try {
+            CameraSession.open(
+                ep.host, ep.socketFactory, guid, name,
+                onEvent = ::onCameraEvent,
+                onClosed = { lost.complete(it) },
+            )
+        } catch (e: Exception) {
+            if (e !is CancellationException && settings.mode == LinkMode.BLE && viaBleShortcut) {
+                skipBleShortcut = true
+                LogBook.i("engine", "相机不接受直连热点，下次先通过蓝牙请求相机开启 Wi-Fi")
+            }
+            throw e
+        }
+        skipBleShortcut = false
         s.allowAppMode = settings.mode == LinkMode.STA
         session = s
         cameraSeen = true

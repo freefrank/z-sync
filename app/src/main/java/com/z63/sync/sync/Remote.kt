@@ -252,6 +252,7 @@ class Remote(private val engine: SyncEngine) {
                 throw e
             }
             if (f == null) { delay(60); continue }
+            if (f.wholeW > 0) { frameW = f.wholeW; frameH = f.wholeH }
             if (!loggedReply) {
                 loggedReply = true
                 val head = f.data.copyOfRange(0, minOf(f.data.size, if (f.jpegOffset > 0) minOf(f.jpegOffset, 96) else 96))
@@ -563,9 +564,13 @@ class Remote(private val engine: SyncEngine) {
                 lastShot = if (r.isSuccess) "已拍摄 " + SimpleDateFormat("HH:mm:ss", Locale.US).format(Date()) else it.lastShot,
             )
         }
-        r.exceptionOrNull()?.let { notify(it.message) }
+        r.exceptionOrNull()?.let { notify(refusalHint(it, frameW, frameH)) }
         statusDirty = true
     }
+
+    /** Whole-frame size of the latest live view reply; 16:9 while the camera is set to video. */
+    @Volatile private var frameW = 0
+    @Volatile private var frameH = 0
 
     private fun onEvent(code: Int, param: Int?) {
         when (code) {
@@ -584,4 +589,15 @@ class Remote(private val engine: SyncEngine) {
         const val DPC_ORIENTATION = 0xD10E
         val STATUS = setOf(0x5001, 0xD1F1)
     }
+}
+
+/**
+ * A Z6III in video mode refuses the shutter with AccessDenied, and its live view turns 16:9
+ * (3984x2240 instead of 6048x4032). Say so instead of a bare refusal.
+ */
+internal fun refusalHint(e: Throwable, frameW: Int, frameH: Int): String? {
+    val wide = frameW > 0 && frameH > 0 && frameW * 100 / frameH in 170..185
+    return if (e is LiveView.Refused && e.code == Ptp.RC_ACCESS_DENIED && wide) {
+        "相机拒绝拍摄：画面是 16:9，相机可能在视频档，请拨到拍照档"
+    } else e.message
 }
