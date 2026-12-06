@@ -20,7 +20,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Camera
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Subject
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.Icon
@@ -36,6 +35,9 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -46,8 +48,22 @@ import com.z63.sync.sync.SyncService
 
 class MainActivity : ComponentActivity() {
 
+    /** Runs once the permissions asked together with it are granted. */
+    private var afterGrant: (() -> Unit)? = null
+
     private val permissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+            val then = afterGrant
+            afterGrant = null
+            if (then == null) return@registerForActivityResult
+            if (result.values.all { it }) {
+                then()
+            } else {
+                android.widget.Toast.makeText(
+                    this, "没有“附近的设备”权限，蓝牙用不了。可在 应用详情 → 权限 里打开。", android.widget.Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -65,7 +81,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    fun requestBasePermissions(withBluetooth: Boolean = false) {
+    /** Asks for what is missing; [then] runs right away when nothing is, or after the grant. */
+    fun requestBasePermissions(withBluetooth: Boolean = false, then: (() -> Unit)? = null) {
         val want = buildList {
             if (Build.VERSION.SDK_INT >= 33) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
@@ -82,7 +99,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
-        if (want.isNotEmpty()) permissionLauncher.launch(want.distinct().toTypedArray())
+        if (want.isEmpty()) {
+            then?.invoke()
+        } else {
+            afterGrant = then
+            permissionLauncher.launch(want.distinct().toTypedArray())
+        }
     }
 
     fun isIgnoringBatteryOptimizations(): Boolean =
@@ -109,6 +131,10 @@ class MainActivity : ComponentActivity() {
 private fun Root(act: MainActivity) {
     LaunchedEffect(Unit) { com.z63.sync.update.Updater.check(manual = false) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    // Pages keep their filters, selection and scroll when another tab is shown.
+    val pages = rememberSaveableStateHolder()
+    var cameraFilter by remember { mutableStateOf<String?>(null) }
+    val connect = { SyncService.start(act, SyncService.ACTION_WATCH) }
     val app = App.instance
     // The remote tab is a dark viewfinder: dark bars and light status icons there.
     val dark = tab == 4
@@ -137,7 +163,6 @@ private fun Root(act: MainActivity) {
                     Triple("相机", Icons.Default.CameraAlt, 1),
                     Triple("遥控", Icons.Default.Camera, 4),
                     Triple("设置", Icons.Default.Settings, 2),
-                    Triple("日志", Icons.Default.Subject, 3),
                 ).forEach { (label, icon, i) ->
                     NavigationBarItem(
                         selected = tab == i, onClick = { tab = i },
@@ -150,12 +175,17 @@ private fun Root(act: MainActivity) {
     ) { pad ->
         Box(Modifier.padding(pad).fillMaxSize()) {
             Column {
-                when (tab) {
-                    0 -> SyncScreen(act, app)
-                    1 -> CameraScreen(app)
-                    2 -> SettingsScreen(act, app)
-                    4 -> RemoteScreen(app) { tab = 0 }
-                    else -> LogScreen(act)
+                pages.SaveableStateProvider(tab) {
+                    when (tab) {
+                        0 -> SyncScreen(
+                            act, app,
+                            onShowFailed = { cameraFilter = FILTER_FAILED; tab = 1 },
+                            onOpenSettings = { tab = 2 },
+                        )
+                        1 -> CameraScreen(app, cameraFilter, onFilterTaken = { cameraFilter = null }, onConnect = connect)
+                        4 -> RemoteScreen(app, onConnect = connect)
+                        else -> SettingsScreen(act, app)
+                    }
                 }
             }
         }

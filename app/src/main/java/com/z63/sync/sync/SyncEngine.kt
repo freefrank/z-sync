@@ -25,6 +25,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -68,7 +69,24 @@ data class SyncState(
     val active: List<Active> = emptyList(),
     val pairingCode: String? = null,
     val recent: List<String> = emptyList(),
+    /** Why the last connection attempt failed, in plain words; null once a session opens. */
+    val problem: String? = null,
+    /** Failed attempts in a row. */
+    val problemCount: Int = 0,
+    /** When the next attempt starts (wall clock), 0 when unknown or waiting for the camera. */
+    val retryAt: Long = 0,
+    /** Files that were tried and are not saved, newest failure first. */
+    val failedFiles: List<FailedFile> = emptyList(),
 )
+
+/** [paused]: failed [SyncEngine] MAX_FAILURES times, retried only when asked. */
+data class FailedFile(val key: String, val name: String, val reason: String, val paused: Boolean)
+
+/** What a set of picked files can give, per download choice (see [SyncEngine.plan]). */
+data class DownloadPlan(val perPick: Map<Pick, Int>, val videos: Int)
+
+/** Outcome of [SyncEngine.requestFiles]: how many were queued and how many had nothing of the asked kind. */
+data class RequestResult(val queued: Int, val missing: Int, val videosLeftOut: Int)
 
 enum class FileStatus { DONE, QUEUED, OLD, FILTERED, FAILED }
 
@@ -132,6 +150,12 @@ class SyncEngine(
     private val manual = ConcurrentHashMap.newKeySet<String>()
     /** Non-connection failures per file; after [MAX_FAILURES] the file is skipped until picked manually. */
     private val failures = ConcurrentHashMap<String, Int>()
+    /** Name and last error of each file in [failures]. */
+    private val failReasons = ConcurrentHashMap<String, Pair<String, String>>()
+    /** Set by [restart]: the old loop's teardown keeps the service running. */
+    @Volatile private var restarting = false
+    /** A session was opened in the current connection attempt. */
+    @Volatile private var openedThisAttempt = false
     private val busyRetries = ConcurrentHashMap<String, Int>()
 
     private class StaleHandle : java.io.IOException("句柄已失效")
@@ -153,6 +177,7 @@ class SyncEngine(
         private const val MAX_FAILURES = 3
         private const val RESERVE_BYTES = 64L shl 20
         private val RESIZED = listOf(Pick.MP2, Pick.MP8)
+        val DOWNLOAD_PICKS = listOf(Pick.MP2, Pick.MP8, Pick.ORIGINAL, Pick.RAW, Pick.VIDEO)
         private val CHANGE_EVENTS = setOf(
             Ptp.EC_OBJECT_ADDED, Ptp.EC_NIKON_OBJECT_ADDED_IN_SDRAM, Ptp.EC_STORE_ADDED, Ptp.EC_STORE_REMOVED,
             Ptp.EC_STORAGE_INFO_CHANGED, Ptp.EC_OBJECT_REMOVED,
@@ -193,7 +218,8 @@ class SyncEngine(
             hints.trySend(Unit)
             return
         }
-        _state.update { it.copy(running = true, watch = watch, done = 0, skipped = 0, failed = 0, message = "启动中") }
+        _state.update { it.copy(running = true, watch = watch, done = 0, skipped = 0, message = "启动中", problem = null, problemCount = 0, retryAt = 0) }
+        publishFailed()
         cameraSeen = false
         eager = true
         bleAwayWait = 60_000L
@@ -231,39 +257,111 @@ class SyncEngine(
         hints.trySend(Unit)
     }
 
+    /**
+     * Starts the connection over with the current settings (say, after the link mode changed),
+     * keeping the service and the counters. Does nothing when not running.
+     */
+    fun restart() {
+        val old = loopJob?.takeIf { it.isActive } ?: return
+        restarting = true
+        loopJob = scope.launch {
+            old.cancelAndJoin()
+            restarting = false
+            _state.update { it.copy(running = true, message = "正在用新的连接方式连接…", problem = null, problemCount = 0, retryAt = 0) }
+            cameraSeen = false
+            eager = true
+            bleAwayWait = 60_000L
+            runLoop()
+        }
+    }
+
+    /** Lets every failed file be tried again; returns how many. Starts nothing by itself. */
+    fun retryFailed(): Int {
+        val keys = failures.keys.toList()
+        keys.forEach { failures.remove(it); failReasons.remove(it) }
+        publishFailed()
+        hints.trySend(Unit)
+        return keys.size
+    }
+
+    /**
+     * Makes "new photos" on the connected camera start after its newest shot now. Returns that
+     * capture date, or null when no camera is connected (only this camera's cut-off changes).
+     */
+    fun resetNewSinceNow(): String? {
+        val s = session ?: return null
+        val newest = newestCapture() ?: return null
+        history.setSince(s.cameraId, newest)
+        LogBook.i("engine", "“新照片”起点重设为 $newest（${s.info.model}）")
+        hints.trySend(Unit)
+        return newest
+    }
+
     /** Subnet sweep is only done when no camera address is known or the user asks for it. */
     @Volatile private var forceDiscovery = false
 
     /**
      * Queue files picked in the camera tab regardless of the "new only" rule. Per selected file:
-     * 2MP/8MP is one resized copy of its shot, 原片 the shot's JPEG/HEIF (the file itself when
-     * there is none), RAW the shot's RAW. Videos always come as they are. Returns how many
-     * selected files had nothing of the asked kind (RAW asked for a JPEG-only shot), or -1 when
-     * no camera is connected.
+     * 2MP/8MP is one resized copy of its shot, 原片 the shot's JPEG/HEIF, RAW the shot's RAW and
+     * 视频 the video itself; videos are left out of the photo choices. Returns null when no
+     * camera is connected.
      */
-    fun requestFiles(handles: Collection<Int>, pick: Pick): Int {
-        val s = session ?: return -1
+    fun requestFiles(handles: Collection<Int>, pick: Pick): RequestResult? {
+        val s = session ?: return null
         val cam = s.cameraId
-        val camResize = Ptp.OC_NIKON_GET_LSS_IMAGE in s.info.operations
+        var queued = 0
         var missing = 0
-        for (h in handles) {
-            val oi = infoCache[h] ?: continue
-            val kind = FileKind.of(oi.fileName)
-            val shot = if (kind == FileKind.VIDEO) listOf(oi) else shotFiles(oi)
-            val key = when {
-                kind == FileKind.VIDEO -> originalKey(cam, oi)
-                pick.resized -> resizeSource(shot)
-                    ?.takeIf { camResize || shot.any { o -> isPhoto(FileKind.of(o.fileName)) } }
-                    ?.let { HistoryDb.resizedKey(cam, it.fileName, pick, it.captureDate) }
-                pick == Pick.RAW -> shot.firstOrNull { FileKind.of(it.fileName) == FileKind.RAW }?.let { originalKey(cam, it) }
-                else -> originalKey(cam, shot.firstOrNull { isPhoto(FileKind.of(it.fileName)) } ?: oi)
+        var videos = 0
+        for (src in sourcesFor(handles, pick, Ptp.OC_NIKON_GET_LSS_IMAGE in s.info.operations)) {
+            when (src) {
+                Src.Missing -> missing++
+                Src.VideoLeftOut -> videos++
+                is Src.File -> {
+                    val k = if (pick.resized) HistoryDb.resizedKey(cam, src.oi.fileName, pick, src.oi.captureDate) else originalKey(cam, src.oi)
+                    manual += k
+                    failures.remove(k); failReasons.remove(k)
+                    queued++
+                }
             }
-            if (key == null) { missing++; continue }
-            manual += key
-            failures.remove(key)
         }
-        hints.trySend(Unit)
-        return missing
+        if (queued > 0) { publishFailed(); hints.trySend(Unit) }
+        return RequestResult(queued, missing, videos)
+    }
+
+    /** How many of [handles] each download choice covers; null when no camera is connected. */
+    fun plan(handles: Collection<Int>): DownloadPlan? {
+        val s = session ?: return null
+        val camResize = Ptp.OC_NIKON_GET_LSS_IMAGE in s.info.operations
+        val per = DOWNLOAD_PICKS.associateWith { p -> sourcesFor(handles, p, camResize).count { it is Src.File } }
+        val videos = handles.count { h -> infoCache[h]?.let { FileKind.of(it.fileName) } == FileKind.VIDEO }
+        return DownloadPlan(per.filterValues { it > 0 }, videos)
+    }
+
+    private sealed interface Src {
+        data class File(val oi: ObjectInfo) : Src
+        data object Missing : Src
+        data object VideoLeftOut : Src
+    }
+
+    /**
+     * The file [pick] takes for each handle (for 2MP/8MP the one the copy is made from). Shots
+     * are indexed once, so picking a whole card stays linear.
+     */
+    private fun sourcesFor(handles: Collection<Int>, pick: Pick, camResize: Boolean): List<Src> {
+        val byShot = infoCache.values.filter { !it.isFolder }.groupBy(::shotKey)
+        return handles.mapNotNull { h -> infoCache[h] }.map { oi ->
+            val kind = FileKind.of(oi.fileName)
+            if (kind == FileKind.VIDEO) return@map if (pick == Pick.VIDEO) Src.File(oi) else Src.VideoLeftOut
+            if (pick == Pick.VIDEO) return@map Src.Missing
+            val shot = byShot[shotKey(oi)] ?: listOf(oi)
+            val photo = shot.firstOrNull { isPhoto(FileKind.of(it.fileName)) }
+            val f = when {
+                pick.resized -> resizeSource(shot)?.takeIf { camResize || photo != null }
+                pick == Pick.RAW -> shot.firstOrNull { FileKind.of(it.fileName) == FileKind.RAW }
+                else -> photo ?: oi.takeIf { kind != FileKind.RAW }
+            }
+            f?.let { Src.File(it) } ?: Src.Missing
+        }
     }
 
     /** Newest capture date on the connected camera's card (camera clock), or null when not connected. */
@@ -335,7 +433,7 @@ class SyncEngine(
                 if (err == null) {
                     backoff = 2000L
                     if (!watch) {
-                        status(Phase.IDLE, "同步完成")
+                        status(Phase.IDLE, doneText("同步完成"))
                         break
                     }
                 } else if (err is ReconnectSignal) {
@@ -350,6 +448,7 @@ class SyncEngine(
                     if (err is InitFailException || err is NoSpace) {
                         status(Phase.ERROR, err.message ?: "相机拒绝连接")
                         backoff = if (err is NoSpace) 300_000L else 30_000L
+                        problem(describeFailure(err, openedThisAttempt, settings.mode), backoff)
                     } else if (watch && (cameraSeen || (err is NotFound && settings.mode == LinkMode.BLE))) {
                         // The camera was here and went away. Switching it off always ends Wi-Fi
                         // (Nikon's "upload while off" runs over Bluetooth), so this is the normal case.
@@ -361,6 +460,7 @@ class SyncEngine(
                         )
                     } else {
                         status(Phase.RETRY_WAIT, "连接中断：${err.message ?: err.javaClass.simpleName}，${backoff / 1000} 秒后重连")
+                        problem(describeFailure(err, openedThisAttempt, settings.mode), backoff)
                     }
                     if (!watch && _state.value.queued == 0 && err !is InitFailException && attemptsWithoutProgress++ >= 4) {
                         status(Phase.ERROR, "多次连接失败：${err.message}")
@@ -376,8 +476,12 @@ class SyncEngine(
         } finally {
             closeSession()
             link.release()
-            _state.update { it.copy(running = false, connections = 0, active = emptyList()) }
+            _state.update { it.copy(running = restarting, connections = 0, active = emptyList()) }
         }
+    }
+
+    private fun problem(text: String, retryIn: Long) {
+        _state.update { it.copy(problem = text, problemCount = it.problemCount + 1, retryAt = System.currentTimeMillis() + retryIn) }
     }
 
     private var attemptsWithoutProgress = 0
@@ -470,6 +574,7 @@ class SyncEngine(
     }
 
     private suspend fun connectAndSync(settings: AppSettings) = coroutineScope {
+        openedThisAttempt = false
         status(Phase.CONNECTING, when (settings.mode) {
             LinkMode.AP -> "正在连接相机热点…"
             LinkMode.STA -> "正在局域网中查找相机…"
@@ -477,8 +582,11 @@ class SyncEngine(
         })
         val ep = acquire(settings) ?: throw NotFound(
             when (settings.mode) {
-                LinkMode.STA -> "局域网中未找到相机（确认相机已连上同一路由器，或在设置里填写相机 IP）"
-                else -> "未连上相机 Wi-Fi（确认相机已开启 Wi-Fi 热点，或在设置里填写 SSID）"
+                LinkMode.STA -> if (settings.staHost.isNotBlank()) "${settings.staHost} 上没有找到相机。确认相机开着、连在同一个 Wi-Fi，IP 没变。"
+                    else "局域网里没有找到相机。确认相机连在和手机相同的 Wi-Fi 上，或在设置里填相机 IP。"
+                LinkMode.AP -> if (settings.apSsid.isNotBlank()) "没连上相机 Wi-Fi ${settings.apSsid}。确认相机的 Wi-Fi 开着。"
+                    else "没连上相机 Wi-Fi。请在手机 Wi-Fi 里连上相机，或在设置里填相机 Wi-Fi 名称。"
+                LinkMode.BLE -> "没连上相机 Wi-Fi。确认相机开着、在手机附近。"
             }
         )
         LogBook.i("engine", "相机地址 ${ep.host}（${ep.via}）")
@@ -500,6 +608,8 @@ class SyncEngine(
             throw e
         }
         skipBleShortcut = false
+        openedThisAttempt = true
+        _state.update { it.copy(problem = null, problemCount = 0, retryAt = 0) }
         s.allowAppMode = settings.mode == LinkMode.STA
         session = s
         cameraSeen = true
@@ -641,7 +751,7 @@ class SyncEngine(
             first = false
             if (queueSize() > 0) transferAll(s, settings)
             if (!_state.value.watch) return
-            status(Phase.WATCHING, "已同步，等待新照片…")
+            status(Phase.WATCHING, doneText("已同步") + "，等待新照片…")
             hints.receive()
             delay(700) // let the camera finish writing the new file
         }
@@ -945,9 +1055,12 @@ class SyncEngine(
                         }
                         val n = if (err is Unavailable) MAX_FAILURES else (failures[job.key] ?: 0) + 1
                         failures[job.key] = n
+                        failReasons[job.key] = job.name to (err.message ?: err.javaClass.simpleName)
                         if (err is Unavailable) LogBook.w("engine", "跳过 ${job.name}：${err.message}")
                         else LogBook.e("engine", "传输失败 ${job.name}（第 $n 次）", err)
-                        _state.update { it.copy(failed = it.failed + 1) }
+                        // A manual pick that keeps failing waits for the user, like any other file.
+                        if (n >= MAX_FAILURES) manual.remove(job.key)
+                        publishFailed()
                         partials.remove(job.key)?.discardWrite()
                         if (n >= MAX_FAILURES) markFile(job, FileStatus.FAILED)
                     }
@@ -1030,6 +1143,7 @@ class SyncEngine(
         partials.remove(job.key)
         history.markDone(job.key, s.cameraId, job.info.fileName, job.size, job.info.captureDate, target.uri.toString())
         manual.remove(job.key)
+        clearFailure(job.key)
         val secs = (System.currentTimeMillis() - t0).coerceAtLeast(1) / 1000.0
         LogBook.i("engine", "完成 ${target.finalName} (${job.size / 1024} KB, %.1f MB/s)".format(job.size / 1048576.0 / secs))
         _state.update {
@@ -1074,6 +1188,7 @@ class SyncEngine(
         }
         history.markDone(job.key, s.cameraId, job.name, data.size.toLong(), job.info.captureDate, target.uri.toString())
         manual.remove(job.key)
+        clearFailure(job.key)
         LogBook.i("engine", "完成 ${target.finalName}（${data.size / 1024} KB，用时 ${System.currentTimeMillis() - t0} ms）")
         _state.update { it.copy(done = it.done + 1, recent = (listOf(target.finalName) + it.recent).take(30)) }
         markFile(job, FileStatus.DONE)
@@ -1134,6 +1249,27 @@ class SyncEngine(
 
     private fun status(p: Phase, msg: String) {
         _state.update { it.copy(phase = p, message = msg) }
+    }
+
+    private fun clearFailure(key: String) {
+        if (failures.remove(key) != null) {
+            failReasons.remove(key)
+            publishFailed()
+        }
+    }
+
+    private fun publishFailed() {
+        val list = failures.entries.map { (k, n) ->
+            val (name, why) = failReasons[k] ?: (k to "")
+            FailedFile(k, name, why, n >= MAX_FAILURES)
+        }.sortedBy { it.name }
+        _state.update { it.copy(failedFiles = list, failed = list.size) }
+    }
+
+    /** "同步完成" and friends, with what did not make it. */
+    private fun doneText(base: String): String {
+        val n = failures.size
+        return if (n == 0) base else "$base，$n 个文件没保存"
     }
 
     private fun closeSession() {

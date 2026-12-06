@@ -10,7 +10,7 @@ class RefusalHintTest {
     private val denied = LiveView.Refused(Ptp.RC_ACCESS_DENIED, "相机拒绝拍摄（AccessDenied）")
 
     @Test fun videoModeIsNamed() {
-        assertEquals("相机拒绝拍摄：画面是 16:9，相机可能在视频档，请拨到拍照档", refusalHint(denied, 3984, 2240))
+        assertEquals("相机可能在视频档（画面是 16:9），请拨到拍照档后再按", refusalHint(denied, 3984, 2240))
     }
 
     @Test fun otherCasesKeepTheMessage() {

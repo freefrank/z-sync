@@ -106,17 +106,6 @@ enum class Control(val label: String, val codes: List<Int>) {
         else -> true
     }
 
-    /** One plain line shown under the value list. */
-    val hint: String
-        get() = when (this) {
-            EV -> "＋ 更亮，－ 更暗（曝光补偿）。长按可恢复 ±0"
-            ISO -> "数值越大画面越亮，但噪点越多。选“自动”让相机决定"
-            APERTURE -> "F 后面的数字越小，背景越虚、进光越多"
-            SHUTTER -> "越快越能定格动作；越慢越亮，但手抖容易糊"
-            WB -> "画面偏黄或偏蓝时换一个试试，平时用“自动”。长按可恢复自动"
-            AUTO_ISO, FOCUS -> ""
-        }
-
     /**
      * What a long press returns to: the value nearest ±0 for brightness, auto for white balance.
      * Null when there is nothing to return to (ISO goes back to auto ISO instead).

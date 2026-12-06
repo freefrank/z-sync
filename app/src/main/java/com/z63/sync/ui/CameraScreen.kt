@@ -73,54 +73,101 @@ import com.z63.sync.App
 import com.z63.sync.data.FileKind
 import com.z63.sync.data.Pick
 import com.z63.sync.sync.CamFile
+import com.z63.sync.sync.DownloadPlan
 import com.z63.sync.sync.FileStatus
+import com.z63.sync.sync.Phase
+import com.z63.sync.sync.RequestResult
+import com.z63.sync.sync.SyncEngine
+import com.z63.sync.sync.SyncState
+import androidx.activity.compose.BackHandler
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.text.style.TextAlign
 
-private val thumbCache = object : LruCache<Int, Bitmap>(24 shl 20) {
-    override fun sizeOf(key: Int, value: Bitmap) = value.byteCount
+// Keyed by file, not handle: handles are reused after a card swap.
+private val thumbCache = object : LruCache<String, Bitmap>(24 shl 20) {
+    override fun sizeOf(key: String, value: Bitmap) = value.byteCount
 }
-private val previewCache = object : LruCache<Int, Bitmap>(64 shl 20) {
-    override fun sizeOf(key: Int, value: Bitmap) = value.byteCount
+private val previewCache = object : LruCache<String, Bitmap>(64 shl 20) {
+    override fun sizeOf(key: String, value: Bitmap) = value.byteCount
 }
 
-private val DOWNLOAD_PICKS = listOf(Pick.MP2, Pick.MP8, Pick.ORIGINAL, Pick.RAW)
+/** Identifies a file on the card across scans; a reused handle gives a different id. */
+private val CamFile.id get() = "${info.handle}|${info.fileName}|${info.captureDate}"
+
+const val FILTER_FAILED = "failed"
+private const val FILTER_ALL = "all"
+private const val FILTER_PENDING = "pending"
+
+private fun CamFile.notSaved() = status != FileStatus.DONE
+private fun CamFile.failed() = status == FileStatus.FAILED || smallStatus == FileStatus.FAILED
+
+private fun matches(f: CamFile, filter: String) = when (filter) {
+    FILTER_ALL -> true
+    FILTER_PENDING -> f.notSaved()
+    FILTER_FAILED -> f.failed()
+    else -> f.kind?.name == filter
+}
 
 /**
  * Browse what is on the card. Tap opens the large preview, long press starts multi-select;
- * downloads ignore the "new only" rule and take one size for everything picked.
+ * downloads ignore the "new only" rule. [filterRequest] switches the filter once (from the sync tab).
  */
 @Composable
-fun CameraScreen(app: App) {
+fun CameraScreen(app: App, filterRequest: String?, onFilterTaken: () -> Unit, onConnect: () -> Unit) {
     val files by app.engine.files.collectAsState()
     val st by app.engine.state.collectAsState()
-    var kind by remember { mutableStateOf<FileKind?>(null) }
-    val selected = remember { emptyList<Int>().toMutableStateList() }
-    var selecting by remember { mutableStateOf(false) }
-    var previewAt by remember { mutableStateOf<Int?>(null) }
-    val shown = files.filter { kind == null || it.kind == kind }
-    val ctx = LocalContext.current
-    val request = { handles: List<Int>, pick: Pick ->
-        val missing = app.engine.requestFiles(handles, pick)
-        val msg = when {
-            missing < 0 -> "相机未连接"
-            missing == handles.size -> "所选照片没有${pick.label}"
-            missing > 0 -> "已加入下载，$missing 张没有${pick.label}"
-            else -> "已加入下载（${pick.label}）"
-        }
-        Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
-        missing >= 0
+    var filter by rememberSaveable { mutableStateOf(FILTER_ALL) }
+    LaunchedEffect(filterRequest) {
+        if (filterRequest != null) { filter = filterRequest; onFilterTaken() }
     }
+    var selected by rememberSaveable { mutableStateOf(setOf<String>()) }
+    var selecting by rememberSaveable { mutableStateOf(false) }
+    var previewAt by remember { mutableStateOf<Int?>(null) }
+    val shown = remember(files, filter) { files.filter { matches(it, filter) } }
+    // A rescan (or a card swap) drops picks that are no longer on the card.
+    LaunchedEffect(files) {
+        val ids = files.mapTo(HashSet()) { it.id }
+        selected = selected.filterTo(HashSet()) { it in ids }
+        if (selected.isEmpty()) selecting = false
+    }
+    val counts = remember(files) {
+        Triple(files.count { it.notSaved() }, files.count { it.failed() }, files.groupingBy { it.kind }.eachCount())
+    }
+    val connected = st.connections > 0
+    val ctx = LocalContext.current
+    fun handlesOf(ids: Collection<String>) = files.filter { it.id in ids }.map { it.info.handle }
+    val request = { handles: List<Int>, pick: Pick ->
+        val r = app.engine.requestFiles(handles, pick)
+        Toast.makeText(ctx, requestMessage(r, pick), Toast.LENGTH_LONG).show()
+        r != null && r.queued > 0
+    }
+    BackHandler(enabled = selecting) { selected = emptySet(); selecting = false }
 
     Column(Modifier.fillMaxSize()) {
+        if (files.isEmpty()) {
+            EmptyState(st, onConnect)
+            return@Column
+        }
+        if (!connected) {
+            Row(
+                Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant).padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    if (st.running) "正在连接相机，下面是上次读到的内容" else "相机没连上，下面是上次读到的内容",
+                    Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+                )
+                if (!st.running) TextButton(onClick = onConnect) { Text("连接") }
+            }
+        }
         if (selecting) {
             Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("已选 ${selected.size}", Modifier.weight(1f))
-                TextButton(onClick = {
-                    selected.clear()
-                    selected.addAll(shown.filter { it.status != FileStatus.DONE }.map { it.info.handle })
-                }) { Text("全选未传") }
-                TextButton(onClick = { selected.clear(); selecting = false }) { Text("取消") }
-                DownloadButton(enabled = selected.isNotEmpty(), label = "下载") { pick ->
-                    if (request(selected.toList(), pick)) { selected.clear(); selecting = false }
+                TextButton(onClick = { selected = shown.filter { it.notSaved() }.mapTo(HashSet()) { it.id } }) { Text("全选未传") }
+                TextButton(onClick = { selected = emptySet(); selecting = false }) { Text("取消") }
+                DownloadButton(app, enabled = selected.isNotEmpty(), label = "下载", handles = { handlesOf(selected) }) { pick ->
+                    if (request(handlesOf(selected), pick)) { selected = emptySet(); selecting = false }
                 }
             }
         } else {
@@ -128,28 +175,28 @@ fun CameraScreen(app: App) {
                 Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                FilterChip(selected = kind == null, onClick = { kind = null }, label = { Text("全部 ${files.size}") })
+                val (pending, failed, byKind) = counts
+                FilterChip(selected = filter == FILTER_ALL, onClick = { filter = FILTER_ALL }, label = { Text("全部 ${files.size}") })
+                if (pending > 0) FilterChip(selected = filter == FILTER_PENDING, onClick = { filter = FILTER_PENDING }, label = { Text("未传 $pending") })
+                if (failed > 0 || filter == FILTER_FAILED) {
+                    FilterChip(selected = filter == FILTER_FAILED, onClick = { filter = FILTER_FAILED }, label = { Text("没保存 $failed") })
+                }
                 FileKind.entries.forEach { k ->
-                    val n = files.count { it.kind == k }
-                    if (n > 0) FilterChip(selected = kind == k, onClick = { kind = k }, label = { Text("${k.label} $n") })
+                    val n = byKind[k] ?: 0
+                    if (n > 0) FilterChip(selected = filter == k.name, onClick = { filter = k.name }, label = { Text("${k.label} $n") })
                 }
             }
-        }
-        if (files.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    if (st.running) "正在读取相机内容…" else "开始同步后，这里显示相机存储卡上的文件",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            return@Column
-        }
-        if (!selecting) {
             Text(
                 "点按看大图，长按多选",
                 Modifier.padding(horizontal = 12.dp),
                 style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+        if (shown.isEmpty()) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("这个分类下没有文件", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            return@Column
         }
         LazyVerticalGrid(
             columns = GridCells.Adaptive(108.dp),
@@ -157,14 +204,14 @@ fun CameraScreen(app: App) {
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            items(shown, key = { it.info.handle }) { f ->
-                val h = f.info.handle
-                val isSel = h in selected
+            items(shown, key = { it.id }) { f ->
+                val id = f.id
+                val isSel = id in selected
                 Tile(
                     app, f, isSel,
                     onClick = {
                         if (selecting) {
-                            if (isSel) selected.remove(h) else selected.add(h)
+                            selected = if (isSel) selected - id else selected + id
                             if (selected.isEmpty()) selecting = false
                         } else {
                             previewAt = shown.indexOf(f)
@@ -172,7 +219,7 @@ fun CameraScreen(app: App) {
                     },
                     onLongClick = {
                         selecting = true
-                        if (!isSel) selected.add(h)
+                        if (!isSel) selected = selected + id
                     },
                 )
             }
@@ -187,19 +234,69 @@ fun CameraScreen(app: App) {
     }
 }
 
+/** No files yet: say whether the camera is missing, being reached, being read, or empty. */
 @Composable
-private fun DownloadButton(enabled: Boolean, label: String, onPick: (Pick) -> Unit) {
-    var open by remember { mutableStateOf(false) }
+private fun EmptyState(st: SyncState, onConnect: () -> Unit) {
+    Column(
+        Modifier.fillMaxSize().padding(32.dp),
+        verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        when {
+            !st.running -> {
+                Text("还没连上相机", style = MaterialTheme.typography.titleMedium)
+                Button(onClick = onConnect, modifier = Modifier.padding(top = 16.dp)) { Text("开始同步并连接相机") }
+            }
+            st.connections == 0 -> {
+                CircularProgressIndicator(Modifier.size(32.dp))
+                Text("正在连接相机…", Modifier.padding(top = 12.dp), style = MaterialTheme.typography.titleMedium)
+                Text(st.problem ?: st.message, Modifier.padding(top = 6.dp), color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+            }
+            st.phase == Phase.SCANNING -> {
+                CircularProgressIndicator(Modifier.size(32.dp))
+                Text("正在读取存储卡…", Modifier.padding(top = 12.dp), style = MaterialTheme.typography.titleMedium)
+                Text(st.message, Modifier.padding(top = 6.dp), color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+            }
+            else -> Text("存储卡上没有照片或视频", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+private fun requestMessage(r: RequestResult?, pick: Pick): String = when {
+    r == null -> "相机没连上"
+    r.queued == 0 && r.videosLeftOut > 0 && r.missing == 0 -> "选中的都是视频，请选“原视频”"
+    r.queued == 0 -> "选中的文件没有${pickLabel(pick)}"
+    else -> buildString {
+        append("已加入下载：${r.queued} 个${pickLabel(pick)}")
+        if (r.missing > 0) append("；${r.missing} 个没有这种格式")
+        if (r.videosLeftOut > 0) append("；${r.videosLeftOut} 个视频没包含（可单独选“原视频”）")
+    }
+}
+
+/** Lists only the choices the picked files have, with how many each covers. */
+@Composable
+private fun DownloadButton(app: App, enabled: Boolean, label: String, handles: () -> List<Int>, onPick: (Pick) -> Unit) {
+    var plan by remember { mutableStateOf<DownloadPlan?>(null) }
+    var count by remember { mutableStateOf(0) }
+    val ctx = LocalContext.current
     Box {
-        Button(enabled = enabled, onClick = { open = true }) {
+        Button(enabled = enabled, onClick = {
+            val hs = handles()
+            val p = app.engine.plan(hs)
+            count = hs.size
+            if (p == null) Toast.makeText(ctx, "相机没连上", Toast.LENGTH_SHORT).show()
+            else if (p.perPick.isEmpty()) Toast.makeText(ctx, "选中的文件没有可下载的格式", Toast.LENGTH_SHORT).show()
+            else plan = p
+        }) {
             Icon(Icons.Default.Download, null, Modifier.size(18.dp))
             Text(label, Modifier.padding(start = 4.dp))
         }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            DOWNLOAD_PICKS.forEach { p ->
+        DropdownMenu(expanded = plan != null, onDismissRequest = { plan = null }) {
+            val p = plan ?: return@DropdownMenu
+            SyncEngine.DOWNLOAD_PICKS.forEach { pick ->
+                val n = p.perPick[pick] ?: return@forEach
                 DropdownMenuItem(
-                    text = { Text(pickLabel(p)) },
-                    onClick = { open = false; onPick(p) },
+                    text = { Text(pickLabel(pick) + if (count > 1) " · $n 个" else "") },
+                    onClick = { plan = null; onPick(pick) },
                 )
             }
         }
@@ -207,20 +304,20 @@ private fun DownloadButton(enabled: Boolean, label: String, onPick: (Pick) -> Un
 }
 
 private fun pickLabel(p: Pick) = when (p) {
-    Pick.MP2 -> "2MP 小图（1920 像素）"
-    Pick.MP8 -> "8MP（3840 像素）"
+    Pick.MP2 -> "2MP 小图"
+    Pick.MP8 -> "8MP 小图"
     Pick.ORIGINAL -> "原片 JPEG/HEIF"
     Pick.RAW -> "RAW"
-    Pick.VIDEO -> "视频"
+    Pick.VIDEO -> "原视频"
 }
 
 @Composable
 private fun rememberThumb(app: App, f: CamFile): Bitmap? {
-    val bmp by produceState<Bitmap?>(thumbCache.get(f.info.handle), f.info.handle) {
+    val bmp by produceState<Bitmap?>(thumbCache.get(f.id), f.id) {
         if (value == null) {
             val bytes = app.engine.thumbnail(f.info.handle)
             value = bytes?.let { runCatching { BitmapFactory.decodeByteArray(it, 0, it.size) }.getOrNull() }
-                ?.also { thumbCache.put(f.info.handle, it) }
+                ?.also { thumbCache.put(f.id, it) }
         }
     }
     return bmp
@@ -288,7 +385,7 @@ private fun Preview(app: App, files: List<CamFile>, start: Int, onClose: () -> U
     val longEdge = with(LocalDensity.current) { maxOf(cfg.screenWidthDp, cfg.screenHeightDp).dp.roundToPx() }.coerceIn(1280, 2560)
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
-            HorizontalPager(state = pager, userScrollEnabled = !zoomed, modifier = Modifier.fillMaxSize(), key = { files[it].info.handle }) { i ->
+            HorizontalPager(state = pager, userScrollEnabled = !zoomed, modifier = Modifier.fillMaxSize(), key = { files[it].id }) { i ->
                 PreviewPage(app, files[i], longEdge, active = i == pager.currentPage) { zoomed = it }
             }
             val f = files.getOrNull(pager.currentPage) ?: return@Box
@@ -307,11 +404,7 @@ private fun Preview(app: App, files: List<CamFile>, start: Int, onClose: () -> U
                         color = Color(0xFFBBBBBB), style = MaterialTheme.typography.bodySmall,
                     )
                 }
-                if (f.kind == FileKind.VIDEO) {
-                    FilledTonalButton(onClick = { onDownload(f, Pick.ORIGINAL) }) { Text("下载") }
-                } else {
-                    DownloadButton(enabled = true, label = "下载") { onDownload(f, it) }
-                }
+                DownloadButton(app, enabled = true, label = "下载", handles = { listOf(f.info.handle) }) { onDownload(f, it) }
             }
         }
     }
@@ -321,10 +414,10 @@ private fun Preview(app: App, files: List<CamFile>, start: Int, onClose: () -> U
 private fun PreviewPage(app: App, f: CamFile, longEdge: Int, active: Boolean, onZoom: (Boolean) -> Unit) {
     val thumb = rememberThumb(app, f)
     // (finished, bitmap): a RAW-only shot or a video finishes without a large picture.
-    val loaded by produceState(previewCache.get(f.info.handle)?.let { true to it } ?: (false to null), f.info.handle) {
+    val loaded by produceState(previewCache.get(f.id)?.let { true to it } ?: (false to null), f.id) {
         if (!value.first) {
             val b = if (f.kind == FileKind.VIDEO) null
-            else runCatching { app.engine.preview(f.info.handle, longEdge) }.getOrNull()?.also { previewCache.put(f.info.handle, it) }
+            else runCatching { app.engine.preview(f.info.handle, longEdge) }.getOrNull()?.also { previewCache.put(f.id, it) }
             value = true to b
         }
     }

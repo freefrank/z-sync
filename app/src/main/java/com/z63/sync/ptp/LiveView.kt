@@ -121,8 +121,11 @@ class LiveView(private val client: PtpIpClient, private val ops: Set<Int>) {
         }
     }
 
-    /** Releases the shutter to the card without autofocus (focus first with [focusAt]). */
-    fun capture() {
+    /**
+     * Releases the shutter to the card without autofocus (focus first with [focusAt]).
+     * [onReleased] runs once the camera has accepted the release, before a long exposure ends.
+     */
+    fun capture(onReleased: () -> Unit = {}) {
         fun release(): PtpIpClient.Response = when {
             OC_CAPTURE_MEDIA in ops -> {
                 val r = client.transact(OC_CAPTURE_MEDIA, intArrayOf(NO_AF, 0)).first
@@ -141,6 +144,7 @@ class LiveView(private val client: PtpIpClient, private val ops: Set<Int>) {
             val why = if (r.code == RC_INVALID_STATUS) prohibitReason() else null
             throw Refused(r.code, "相机拒绝拍摄（${Ptp.opName(r.code)}）" + (why?.let { "：$it" } ?: ""))
         }
+        onReleased()
         // Long exposures keep the camera busy; the picture itself arrives as an ObjectAdded event.
         val w = waitReady(100, 60_000)
         if (w != Ptp.RC_OK) throw Refused(w, "拍摄后相机未就绪（${Ptp.opName(w)}）")
