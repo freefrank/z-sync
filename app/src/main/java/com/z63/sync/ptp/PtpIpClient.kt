@@ -52,16 +52,20 @@ class PtpIpClient(
     var cameraName = ""; private set
     var cameraGuid: ByteArray = ByteArray(16); private set
     var sessionOpen = false; private set
+    /** The handshake step in progress, for the log when a connection attempt fails. */
+    @Volatile var stage = "未开始"; private set
 
     /** Reusable receive buffer for packet headers and small payloads. */
     private val hdr = ByteArray(8)
 
     fun connect(withEvents: Boolean = true) {
+        stage = "建立 TCP 连接"
         cmd = openSocket()
         cmdIn = BufferedInputStream(cmd.getInputStream(), 1 shl 18)
         cmdOut = BufferedOutputStream(cmd.getOutputStream(), 1 shl 16)
 
         val req = PtpWriter().bytes(guid).utf16z(friendlyName).u32(Ptp.PTPIP_VERSION).toByteArray()
+        stage = "等待相机回应连接请求"
         sendPacket(cmdOut, Ptp.PKT_INIT_CMD_REQ, req)
         val (type, payload) = readPacket(cmdIn)
         when (type) {
@@ -79,6 +83,7 @@ class PtpIpClient(
         }
 
         if (withEvents) {
+            stage = "打开事件通道"
             val s = openSocket()
             val ein = BufferedInputStream(s.getInputStream())
             val eout = BufferedOutputStream(s.getOutputStream())
@@ -93,6 +98,7 @@ class PtpIpClient(
             evtOut = eout
             thread(name = "ptpip-evt-$connectionNumber", isDaemon = true) { eventLoop(ein) }
         }
+        stage = "读取相机信息"
     }
 
     private fun openSocket(): Socket {
@@ -260,6 +266,7 @@ class PtpIpClient(
     fun getDeviceInfo(): DeviceInfo = DeviceInfo.parse(checked(Ptp.OC_GET_DEVICE_INFO) ?: EMPTY)
 
     fun openSession(sessionId: Int = 1) {
+        stage = "OpenSession"
         // OpenSession must be sent with transaction id 0.
         lock.withLock { tid = -1 }
         val (resp, _) = transact(Ptp.OC_OPEN_SESSION, intArrayOf(sessionId))

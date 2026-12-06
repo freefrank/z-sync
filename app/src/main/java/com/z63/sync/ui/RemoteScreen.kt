@@ -1,5 +1,21 @@
 package com.z63.sync.ui
 
+import android.view.HapticFeedbackConstants
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.rememberTextMeasurer
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.roundToInt
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
@@ -10,12 +26,10 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.animateDpAsState
@@ -111,7 +125,10 @@ import com.z63.sync.data.GridStyle
 import com.z63.sync.ptp.Control
 import com.z63.sync.sync.Guides
 import com.z63.sync.sync.Remote
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 private val TIMERS = listOf(0, 2, 3, 5, 10)
@@ -169,18 +186,13 @@ fun RemoteScreen(app: App, onConnect: () -> Unit) {
     val shown = open?.takeIf { it in st.controls }
 
     Column(Modifier.fillMaxSize().background(Color.Black)) {
-        TopBar(
-            st, prefs,
-            onGrid = { g -> upd { it.copy(remoteGrid = g) } },
-            onCorner = { upd { it.copy(remoteSpiral = (it.remoteSpiral + 1) % 4) } },
-            onRotate = { remote.rotate() },
-        )
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
             val boxAspect = maxWidth / maxHeight
             when {
                 st.offline -> Offline(onConnect)
                 st.problem != null && !st.live -> Problem(st.problem!!)
-                else -> Picture(remote, prefs, boxAspect, blink.value) { open = null }
+                // Top-aligned, so the room left under a landscape picture holds the dial.
+                else -> Picture(remote, prefs, boxAspect, blink.value, Modifier.align(Alignment.TopCenter)) { open = null }
             }
             if (st.connecting && !st.live) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -189,28 +201,35 @@ fun RemoteScreen(app: App, onConnect: () -> Unit) {
                     Text("正在打开相机画面…", color = Dim)
                 }
             }
+            // Readings from a camera that is gone would only mislead.
+            if (!st.offline) Readings(st, Modifier.align(Alignment.TopStart))
             if (st.live && st.problem != null) {
-                Pill(st.problem!!, Modifier.align(Alignment.TopCenter).padding(top = 12.dp))
+                Pill(st.problem!!, Modifier.align(Alignment.TopCenter).padding(top = 48.dp))
             }
             CountdownNumber(st.countdown)
             var lastNotice by remember { mutableStateOf("") }
             st.notice?.text?.let { lastNotice = it }
-            // The value list floats over the bottom of the picture, so the picture never jumps.
+            // The value panel floats over the bottom, so the picture never jumps.
             var lastShown by remember { mutableStateOf(Control.EV) }
             shown?.let { lastShown = it }
+            var panelHeight by remember { mutableIntStateOf(0) }
             androidx.compose.animation.AnimatedVisibility(
                 visible = shown != null,
-                modifier = Modifier.align(Alignment.BottomCenter),
+                modifier = Modifier.align(Alignment.BottomCenter).onSizeChanged { panelHeight = it.height },
                 enter = slideInVertically(spring(stiffness = Spring.StiffnessMediumLow)) { it } + fadeIn(),
                 exit = slideOutVertically(spring(stiffness = Spring.StiffnessMediumLow)) { it } + fadeOut(),
             ) {
                 AnimatedContent(
                     targetState = lastShown,
                     transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(120)) },
-                    label = "strip",
-                ) { c -> ValueStrip(c, st, remote) }
+                    label = "panel",
+                ) { c -> ValuePanel(c, st, remote) }
             }
-            val noticeLift by animateDpAsState(if (shown != null) 120.dp else 12.dp, tween(220), label = "noticeLift")
+            val density = LocalDensity.current
+            val noticeLift by animateDpAsState(
+                if (shown != null) with(density) { panelHeight.toDp() } + 12.dp else 12.dp,
+                tween(220), label = "noticeLift",
+            )
             androidx.compose.animation.AnimatedVisibility(
                 visible = st.notice != null,
                 modifier = Modifier.align(Alignment.BottomCenter).padding(start = 12.dp, end = 12.dp, bottom = noticeLift),
@@ -233,28 +252,17 @@ fun RemoteScreen(app: App, onConnect: () -> Unit) {
                 remote.reset(c)
             },
         )
-        Row(
-            Modifier.fillMaxWidth().height(116.dp).padding(horizontal = 20.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f)) {
-                if (!st.offline) st.shotsLeft?.let {
-                    Text("还能拍 $it 张", color = Color.White, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
-                }
-                AnimatedContent(st.lastShot, label = "shot", transitionSpec = { fadeIn() togetherWith fadeOut() }) {
-                    Text(it ?: "", color = Dim, style = MaterialTheme.typography.bodySmall, maxLines = 1)
-                }
-            }
-            Shutter(
-                enabled = st.countdown != null || (st.live && !st.shooting),
-                busy = st.shooting,
-                countdown = st.countdown,
-                total = st.countdownTotal,
-            ) { remote.shoot(prefs.remoteTimer) }
-            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
-                TimerPicker(prefs.remoteTimer) { t -> upd { it.copy(remoteTimer = t) } }
-            }
-        }
+        ActionRow(
+            st, prefs,
+            onGrid = {
+                val next = GridStyle.entries[(prefs.remoteGrid.ordinal + 1) % GridStyle.entries.size]
+                upd { it.copy(remoteGrid = next) }
+            },
+            onCorner = { upd { it.copy(remoteSpiral = (it.remoteSpiral + 1) % 4) } },
+            onRotate = { remote.rotate() },
+            onTimer = { t -> upd { it.copy(remoteTimer = t) } },
+            onShoot = { remote.shoot(prefs.remoteTimer) },
+        )
     }
 }
 
@@ -262,12 +270,12 @@ fun RemoteScreen(app: App, onConnect: () -> Unit) {
 
 /** The live picture. Reads [Remote.view] itself, so new frames redraw only this. */
 @Composable
-private fun Picture(remote: Remote, prefs: AppSettings, boxAspect: Float, blink: Float, onTap: () -> Unit) {
+private fun Picture(remote: Remote, prefs: AppSettings, boxAspect: Float, blink: Float, modifier: Modifier, onTap: () -> Unit) {
     val v by remote.view.collectAsState()
     val frame = v.frame ?: return
     val aspect = frame.width.toFloat() / frame.height
     Box(
-        Modifier.aspectRatio(aspect, matchHeightConstraintsFirst = boxAspect > aspect)
+        modifier.aspectRatio(aspect, matchHeightConstraintsFirst = boxAspect > aspect)
             .pointerInput(Unit) {
                 detectTapGestures { p ->
                     onTap()
@@ -419,48 +427,99 @@ private fun Pill(text: String, modifier: Modifier = Modifier) {
 
 // ---------------------------------------------------------------------- bars
 
+/** Mode, battery, shots left and the last shot, over the top edge of the picture. */
 @Composable
-private fun TopBar(st: Remote.State, prefs: AppSettings, onGrid: (GridStyle) -> Unit, onCorner: () -> Unit, onRotate: () -> Unit) {
-    var menu by remember { mutableStateOf(false) }
+private fun Readings(st: Remote.State, modifier: Modifier) {
+    val shade = TextStyle(color = Color.White, shadow = Shadow(Color.Black.copy(alpha = 0.8f), Offset(0f, 1f), 6f))
     Row(
-        Modifier.fillMaxWidth().height(48.dp).padding(start = 14.dp, end = 4.dp),
+        modifier.fillMaxWidth()
+            .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.45f), Color.Transparent)))
+            .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        st.mode?.let {
+            Text(
+                Control.modeName(it),
+                Modifier.border(1.dp, Color.White, RoundedCornerShape(4.dp)).padding(horizontal = 6.dp, vertical = 1.dp),
+                style = shade, fontSize = 13.sp, fontWeight = FontWeight.Bold,
+            )
+        }
+        st.battery?.let {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.BatteryFull, null, Modifier.size(16.dp), tint = if (it <= 20) Color(0xFFFF453A) else Color.White)
+                Text("$it%", style = shade, fontSize = 13.sp)
+            }
+        }
+        st.shotsLeft?.let { Text("还能拍 $it 张", style = shade, fontSize = 13.sp, maxLines = 1) }
+        Spacer(Modifier.weight(1f))
+        AnimatedContent(st.lastShot, label = "shot", transitionSpec = { fadeIn() togetherWith fadeOut() }) {
+            Text(it ?: "", style = shade.copy(color = Color(0xFFD8D8D8)), fontSize = 12.sp, maxLines = 1)
+        }
+    }
+}
+
+/** Everything the thumb needs, at the bottom: guides and spiral corner, shutter, turn and timer. */
+@Composable
+private fun ActionRow(
+    st: Remote.State,
+    prefs: AppSettings,
+    onGrid: () -> Unit,
+    onCorner: () -> Unit,
+    onRotate: () -> Unit,
+    onTimer: (Int) -> Unit,
+    onShoot: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().height(96.dp).padding(horizontal = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            // Readings from a camera that is gone would only mislead.
-            if (st.offline) return@Row
-            st.mode?.let {
-                Text(
-                    Control.modeName(it),
-                    Modifier.border(1.dp, Color.White, RoundedCornerShape(4.dp)).padding(horizontal = 6.dp, vertical = 1.dp),
-                    color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold,
-                )
-            }
-            st.battery?.let {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.BatteryFull, null, Modifier.size(18.dp), tint = if (it <= 20) Color(0xFFFF453A) else Color.White)
-                    Text("$it%", color = Color.White, style = MaterialTheme.typography.bodyMedium)
-                }
-            }
-        }
-        if (st.live) BarButton(Icons.Default.ScreenRotation, "旋转", onRotate)
-        AnimatedVisibility(prefs.remoteGrid == GridStyle.SPIRAL, enter = fadeIn() + expandHorizontally(), exit = fadeOut() + shrinkHorizontally()) {
-            BarButton(Icons.Default.Autorenew, "螺旋" + Guides.CORNERS[prefs.remoteSpiral % 4], onCorner)
-        }
-        Box {
-            BarButton(
+        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.SpaceEvenly) {
+            ActionButton(
                 if (prefs.remoteGrid == GridStyle.NONE) Icons.Default.GridOff else Icons.Default.GridOn,
-                "构图线",
-            ) { menu = true }
-            DropdownMenu(menu, onDismissRequest = { menu = false }, containerColor = MenuBg) {
-                GridStyle.entries.forEach { g ->
-                    DropdownMenuItem(
-                        text = { MenuText(g.label, g == prefs.remoteGrid) },
-                        onClick = { menu = false; onGrid(g) },
-                    )
+                if (prefs.remoteGrid == GridStyle.NONE) "构图线" else prefs.remoteGrid.label,
+                active = prefs.remoteGrid != GridStyle.NONE,
+                onClick = onGrid,
+            )
+            // A fixed slot, so the other buttons stay put when it comes and goes.
+            Box(Modifier.width(64.dp)) {
+                androidx.compose.animation.AnimatedVisibility(
+                    prefs.remoteGrid == GridStyle.SPIRAL,
+                    enter = fadeIn() + scaleIn(initialScale = 0.7f),
+                    exit = fadeOut() + scaleOut(targetScale = 0.7f),
+                ) {
+                    ActionButton(Icons.Default.Autorenew, "朝" + Guides.CORNERS[prefs.remoteSpiral % 4], onClick = onCorner)
                 }
             }
         }
+        Shutter(
+            enabled = st.countdown != null || (st.live && !st.shooting),
+            busy = st.shooting,
+            countdown = st.countdown,
+            total = st.countdownTotal,
+            onClick = onShoot,
+        )
+        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.SpaceEvenly) {
+            ActionButton(Icons.Default.ScreenRotation, "旋转", enabled = st.live, onClick = onRotate)
+            TimerButton(prefs.remoteTimer, onTimer)
+        }
+    }
+}
+
+@Composable
+private fun ActionButton(icon: ImageVector, label: String, active: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
+    val bg by animateColorAsState(if (active) Accent else PanelHi, tween(180), label = "actionBg")
+    val fg = if (active) Color.Black else Color.White
+    Column(
+        Modifier.width(64.dp).clip(RoundedCornerShape(14.dp)).clickable(enabled = enabled, onClick = onClick)
+            .alpha(if (enabled) 1f else 0.35f).padding(vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(Modifier.size(42.dp).clip(CircleShape).background(bg), contentAlignment = Alignment.Center) {
+            Icon(icon, null, Modifier.size(22.dp), tint = fg)
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(label, color = if (active) Accent else Dim, fontSize = 11.sp, maxLines = 1)
     }
 }
 
@@ -473,27 +532,13 @@ private fun MenuText(text: String, selected: Boolean) {
     )
 }
 
-@Composable
-private fun BarButton(icon: ImageVector, label: String?, onClick: () -> Unit) {
-    Row(
-        Modifier.clip(RoundedCornerShape(18.dp)).clickable(onClick = onClick).padding(horizontal = 8.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(icon, null, Modifier.size(20.dp), tint = Color.White)
-        if (label != null) {
-            Spacer(Modifier.width(4.dp))
-            Text(label, color = Color.White, style = MaterialTheme.typography.bodyMedium)
-        }
-    }
-}
-
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ControlRow(st: Remote.State, open: Control?, onTap: (Control) -> Unit, onLongPress: (Control) -> Unit) {
     val tiles = TILES.filter { it in st.controls }
     if (tiles.isEmpty()) return
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+        Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         tiles.forEach { c ->
@@ -507,7 +552,7 @@ private fun ControlRow(st: Remote.State, open: Control?, onTap: (Control) -> Uni
                     .border(1.5.dp, edge, RoundedCornerShape(12.dp))
                     .combinedClickable(onClick = { onTap(c) }, onLongClick = { onLongPress(c) })
                     .alpha(if (s.enabled) 1f else 0.45f)
-                    .padding(vertical = 8.dp),
+                    .padding(vertical = 5.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -519,27 +564,33 @@ private fun ControlRow(st: Remote.State, open: Control?, onTap: (Control) -> Uni
                     transitionSpec = { (fadeIn(tween(160)) + slideInVertically { it / 3 }) togetherWith fadeOut(tween(100)) },
                     label = "tileValue",
                 ) {
-                    Text(it, color = Color.White, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    Text(it, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                 }
             }
         }
     }
 }
 
-/** One entry of the value list; [value] null stands for auto ISO. */
-private class Option(val value: Long?, val label: String)
+/** One entry of the value list; [value] null stands for auto ISO. [major] marks a whole stop. */
+private class Option(val value: Long?, val label: String, val major: Boolean)
+
+/** Distance between neighbouring values on the dial. */
+private val STEP = 26.dp
 
 @Composable
-private fun ValueStrip(c: Control, st: Remote.State, remote: Remote) {
+private fun ValuePanel(c: Control, st: Remote.State, remote: Remote) {
     val s = st.controls[c] ?: return
     val haptic = LocalHapticFeedback.current
     val options = buildList {
-        if (c == Control.ISO && st.controls[Control.AUTO_ISO] != null) add(Option(null, "自动"))
-        c.offered(s.code, s.desc.values).forEach { add(Option(it, c.format(s.code, it))) }
+        if (c == Control.ISO && st.controls[Control.AUTO_ISO] != null) add(Option(null, "自动", true))
+        c.offered(s.code, s.desc.values).forEach { add(Option(it, c.format(s.code, it), c.major(s.code, it))) }
     }
     val selected = when {
         c == Control.ISO && st.autoIso -> options.indexOfFirst { it.value == null }
         else -> options.indexOfFirst { it.value == s.desc.current }
+    }
+    fun pick(o: Option) {
+        if (c == Control.ISO) remote.pickIso(o.value) else o.value?.let { remote.set(c, it) }
     }
     // Offered only while there is something to go back to.
     val canReset = when (c) {
@@ -547,9 +598,22 @@ private fun ValueStrip(c: Control, st: Remote.State, remote: Remote) {
         Control.EV, Control.WB -> c.resetValue(s.desc.values)?.let { it != s.desc.current } ?: false
         else -> false
     }
-    Column(Modifier.fillMaxWidth().background(Panel.copy(alpha = 0.9f)).padding(top = 8.dp, bottom = 6.dp)) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(c.hint, Modifier.weight(1f), color = Dim, style = MaterialTheme.typography.bodySmall)
+    // Where the dial points while it turns; the camera's value otherwise.
+    var pointed by remember(c) { mutableIntStateOf(selected) }
+    val readout = options.getOrNull(if (c == Control.WB) selected else pointed)?.label
+        ?: c.format(s.code, s.desc.current)
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp))
+            .background(Panel.copy(alpha = 0.92f))
+            // Taps on the panel must not reach the picture under it (that would refocus).
+            .pointerInput(Unit) { detectTapGestures { } }
+            .padding(top = 10.dp, bottom = 8.dp),
+    ) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(c.label, color = Dim, style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.width(10.dp))
+            Text(readout, color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            Spacer(Modifier.weight(1f))
             if (canReset) {
                 Text(
                     if (c == Control.EV) "恢复 ±0" else "恢复自动",
@@ -559,39 +623,176 @@ private fun ValueStrip(c: Control, st: Remote.State, remote: Remote) {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             remote.reset(c)
                         }
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                    color = Accent, style = MaterialTheme.typography.labelMedium,
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    color = Accent, style = MaterialTheme.typography.labelLarge,
                 )
             }
         }
-        Spacer(Modifier.height(8.dp))
-        if (options.isEmpty()) {
-            Text("相机没有给出可选值", Modifier.padding(horizontal = 14.dp), color = Dim, style = MaterialTheme.typography.bodySmall)
-            return@Column
+        Text(
+            c.hint, Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+            color = Dim, style = MaterialTheme.typography.bodySmall, maxLines = 2,
+        )
+        Spacer(Modifier.height(6.dp))
+        when {
+            options.isEmpty() ->
+                Text("相机没有给出可选值", Modifier.padding(horizontal = 16.dp), color = Dim, style = MaterialTheme.typography.bodySmall)
+            c == Control.WB -> Chips(options, selected, ::pick)
+            else -> Dial(options, selected, onPoint = { pointed = it }) { pick(options[it]) }
         }
-        val list = rememberLazyListState(initialFirstVisibleItemIndex = (selected - 2).coerceAtLeast(0))
-        val density = LocalDensity.current
-        // Keep the chosen value in the middle.
-        LaunchedEffect(selected) {
-            if (selected < 0) return@LaunchedEffect
-            val info = list.layoutInfo
-            val itemW = info.visibleItemsInfo.firstOrNull { it.index == selected }?.size ?: with(density) { 64.dp.roundToPx() }
-            val viewW = info.viewportEndOffset - info.viewportStartOffset
-            list.animateScrollToItem(selected, -(viewW / 2 - itemW / 2))
-        }
-        LazyRow(
-            state = list,
-            flingBehavior = rememberSnapFlingBehavior(list),
-            contentPadding = PaddingValues(horizontal = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            itemsIndexed(options) { i, o ->
-                Chip(o.label, i == selected) {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    if (c == Control.ISO) remote.pickIso(o.value) else o.value?.let { remote.set(c, it) }
-                }
+    }
+}
+
+/** White balance: a few named choices, as chips. */
+@Composable
+private fun Chips(options: List<Option>, selected: Int, onPick: (Option) -> Unit) {
+    val haptic = LocalHapticFeedback.current
+    val list = rememberLazyListState(initialFirstVisibleItemIndex = (selected - 2).coerceAtLeast(0))
+    val density = LocalDensity.current
+    // Keep the chosen value in the middle.
+    LaunchedEffect(selected) {
+        if (selected < 0) return@LaunchedEffect
+        val info = list.layoutInfo
+        val itemW = info.visibleItemsInfo.firstOrNull { it.index == selected }?.size ?: with(density) { 64.dp.roundToPx() }
+        val viewW = info.viewportEndOffset - info.viewportStartOffset
+        list.animateScrollToItem(selected, -(viewW / 2 - itemW / 2))
+    }
+    LazyRow(
+        state = list,
+        flingBehavior = rememberSnapFlingBehavior(list),
+        contentPadding = PaddingValues(horizontal = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        itemsIndexed(options) { i, o ->
+            Chip(o.label, i == selected) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onPick(o)
             }
         }
+    }
+}
+
+/**
+ * A ruler under a fixed needle: drag or fling it, or tap a tick. Each value passed gives a light
+ * tick on the hand, whole stops a firmer one. The camera is asked only once the dial comes to
+ * rest; if it refuses, the dial turns back to the camera's value.
+ */
+@Composable
+private fun Dial(options: List<Option>, selected: Int, onPoint: (Int) -> Unit, onPick: (Int) -> Unit) {
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val measurer = rememberTextMeasurer()
+    val step = with(density) { STEP.toPx() }
+    val last = options.lastIndex
+    val pos = remember { Animatable(selected.coerceAtLeast(0).toFloat()) }
+    var touching by remember { mutableStateOf(false) }
+    var releasedAt by remember { mutableLongStateOf(0L) }
+    val current by rememberUpdatedState(selected)
+    val point by rememberUpdatedState(onPoint)
+    val pickNow by rememberUpdatedState(onPick)
+
+    // Follow the camera while the hand is off the dial. Right after a release, give the camera a
+    // moment: if nothing comes back (the value was not taken), turn back to what it has.
+    LaunchedEffect(selected) {
+        snapshotFlow { touching }.collect { t ->
+            if (t || selected < 0) return@collect
+            val wait = 900 - (System.currentTimeMillis() - releasedAt)
+            if (pos.value.roundToInt() != selected && wait > 0) delay(wait)
+            // A touch stops this animation; keep following afterwards.
+            if (!touching) try {
+                pos.animateTo(selected.toFloat(), spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow))
+            } catch (e: CancellationException) {
+                currentCoroutineContext().ensureActive()
+            }
+        }
+    }
+    val opts by rememberUpdatedState(options)
+    LaunchedEffect(last) {
+        var prev = -1
+        snapshotFlow { pos.value.roundToInt().coerceIn(0, last.coerceAtLeast(0)) }.collect { i ->
+            point(i)
+            if (prev >= 0 && i != prev && touching) {
+                view.performHapticFeedback(
+                    if (opts.getOrNull(i)?.major == true) HapticFeedbackConstants.VIRTUAL_KEY else HapticFeedbackConstants.CLOCK_TICK,
+                )
+            }
+            prev = i
+        }
+    }
+
+    suspend fun settle(target: Int, velocity: Float) {
+        pos.animateTo(target.toFloat(), spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessLow), initialVelocity = velocity)
+        releasedAt = System.currentTimeMillis()
+        touching = false
+        if (target != current) pickNow(target)
+    }
+
+    val labels = remember(options.map { it.label }) {
+        val style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Medium)
+        options.map { if (it.major) measurer.measure(it.label, style) else null }
+    }
+    Canvas(
+        Modifier.fillMaxWidth().height(60.dp)
+            .pointerInput(last) {
+                val tracker = VelocityTracker()
+                detectHorizontalDragGestures(
+                    onDragStart = {
+                        touching = true
+                        tracker.resetTracking()
+                        scope.launch { pos.stop() }
+                    },
+                    onDragEnd = {
+                        val v = -tracker.calculateVelocity().x / step // values per second
+                        val target = (pos.value + v * 0.2f).roundToInt().coerceIn(0, last)
+                        scope.launch { settle(target, v) }
+                    },
+                    onDragCancel = { scope.launch { settle(pos.value.roundToInt().coerceIn(0, last), 0f) } },
+                ) { change, dx ->
+                    change.consume()
+                    tracker.addPosition(change.uptimeMillis, change.position)
+                    scope.launch { pos.snapTo((pos.value - dx / step).coerceIn(-0.4f, last + 0.4f)) }
+                }
+            }
+            .pointerInput(last) {
+                detectTapGestures { p ->
+                    touching = true
+                    val target = (pos.value + (p.x - size.width / 2f) / step).roundToInt().coerceIn(0, last)
+                    scope.launch { settle(target, 0f) }
+                }
+            },
+    ) {
+        val cx = size.width / 2
+        val base = size.height - 4.dp.toPx()
+        val from = floor(pos.value - cx / step).toInt().coerceAtLeast(0)
+        val to = ceil(pos.value + cx / step).toInt().coerceAtMost(last)
+        val numbered = ArrayList<Pair<Float, Int>>()
+        for (i in from..to) {
+            val o = options[i]
+            val x = cx + (i - pos.value) * step
+            val d = abs(x - cx) / cx
+            val fade = (1f - d * d * 0.85f).coerceIn(0.12f, 1f)
+            val h = if (o.major) 18.dp.toPx() else 9.dp.toPx()
+            drawLine(
+                Color.White.copy(alpha = fade * if (o.major) 0.95f else 0.6f),
+                Offset(x, base - h), Offset(x, base),
+                strokeWidth = if (o.major) 2.dp.toPx() else 1.5.dp.toPx(), cap = StrokeCap.Round,
+            )
+            if (o.major) numbered += x to i
+        }
+        // Numbers nearest the needle first; one that would run into a drawn one is left out.
+        val gap = 6.dp.toPx()
+        val drawn = ArrayList<ClosedFloatingPointRange<Float>>()
+        numbered.sortedBy { abs(it.first - cx) }.forEach { (x, i) ->
+            val t = labels.getOrNull(i) ?: return@forEach
+            val left = x - t.size.width / 2f
+            val span = left - gap..left + t.size.width + gap
+            if (drawn.any { it.start < span.endInclusive && span.start < it.endInclusive }) return@forEach
+            drawn += span
+            val fade = (1f - (abs(x - cx) / cx).let { it * it } * 0.85f).coerceIn(0.12f, 1f)
+            val near = abs(x - cx) < step / 2
+            drawText(t, color = if (near) Accent else Color.White, topLeft = Offset(left, 0f), alpha = fade)
+        }
+        drawLine(Accent, Offset(cx, 20.dp.toPx()), Offset(cx, size.height), strokeWidth = 3.dp.toPx(), cap = StrokeCap.Round)
     }
 }
 
@@ -609,20 +810,14 @@ private fun Chip(text: String, selected: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun TimerPicker(seconds: Int, onPick: (Int) -> Unit) {
+private fun TimerButton(seconds: Int, onPick: (Int) -> Unit) {
     var menu by remember { mutableStateOf(false) }
-    val bg by animateColorAsState(if (seconds > 0) Accent else Panel, tween(180), label = "timerBg")
-    val fg = if (seconds > 0) Color.Black else Color.White
     Box {
-        Row(
-            Modifier.clip(RoundedCornerShape(20.dp)).background(bg)
-                .clickable { menu = true }.padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(if (seconds == 0) Icons.Default.TimerOff else Icons.Default.Timer, null, Modifier.size(20.dp), tint = fg)
-            Spacer(Modifier.width(4.dp))
-            Text(if (seconds == 0) "定时" else "$seconds 秒", color = fg, style = MaterialTheme.typography.bodyMedium)
-        }
+        ActionButton(
+            if (seconds == 0) Icons.Default.TimerOff else Icons.Default.Timer,
+            if (seconds == 0) "定时" else "$seconds 秒",
+            active = seconds > 0,
+        ) { menu = true }
         DropdownMenu(menu, onDismissRequest = { menu = false }, containerColor = MenuBg) {
             TIMERS.forEach { t ->
                 DropdownMenuItem(
@@ -660,7 +855,7 @@ private fun Shutter(enabled: Boolean, busy: Boolean, countdown: Int?, total: Int
             progress.snapTo(0f)
         }
     }
-    Box(Modifier.size(84.dp).scale(scale), contentAlignment = Alignment.Center) {
+    Box(Modifier.size(78.dp).scale(scale), contentAlignment = Alignment.Center) {
         Canvas(Modifier.fillMaxSize()) {
             val sw = 4.dp.toPx()
             drawCircle(Color.White, radius = size.minDimension / 2 - sw / 2, style = Stroke(sw))
@@ -673,7 +868,7 @@ private fun Shutter(enabled: Boolean, busy: Boolean, countdown: Int?, total: Int
             }
         }
         Box(
-            Modifier.size(66.dp).clip(CircleShape).background(fill)
+            Modifier.size(62.dp).clip(CircleShape).background(fill)
                 .clickable(interactionSource = press, indication = null, enabled = enabled, onClick = onClick),
             contentAlignment = Alignment.Center,
         ) {

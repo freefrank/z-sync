@@ -85,15 +85,25 @@ enum class Control(val label: String, val codes: List<Int>) {
         }
         AUTO_ISO -> if (v != 0L) "开" else "关"
         EV -> {
-            val ev = Math.round(v / 100.0) / 10.0
+            // Whole stops without a decimal ("+1"), thirds and halves with one ("+1.3").
+            val tenths = Math.round(v / 100.0)
             when {
-                ev > 0 -> "+%.1f".format(ev)
-                ev < 0 -> "%.1f".format(ev)
-                else -> "±0"
+                tenths == 0L -> "±0"
+                tenths % 10 == 0L -> (if (tenths > 0) "+" else "-") + Math.abs(tenths / 10)
+                else -> (if (tenths > 0) "+" else "-") + "%d.%d".format(Math.abs(tenths) / 10, Math.abs(tenths) % 10)
             }
         }
         WB -> WB_NAMES[v.toInt()] ?: "0x%X".format(v)
         FOCUS -> FOCUS_NAMES[v.toInt()] ?: "0x%X".format(v)
+    }
+
+    /** A whole stop: drawn as a long tick with its number on the dial, and felt as a firmer tick. */
+    fun major(code: Int, v: Long): Boolean = when (this) {
+        EV -> (Math.abs(v) % 1000).let { it <= 20 || it >= 980 }
+        APERTURE -> v in FULL_APERTURES
+        ISO -> v in FULL_ISO
+        SHUTTER -> format(code, v) in FULL_SHUTTER
+        else -> true
     }
 
     /** One plain line shown under the value list. */
@@ -165,6 +175,14 @@ enum class Control(val label: String, val codes: List<Int>) {
 
         private val FOCUS_NAMES = mapOf(
             1 to "MF", 2 to "AF", 0x8010 to "AF-S", 0x8011 to "AF-C", 0x8012 to "AF-A", 0x8013 to "AF-F",
+        )
+
+        private val FULL_APERTURES = setOf(100L, 140L, 200L, 280L, 400L, 560L, 800L, 1100L, 1600L, 2200L, 3200L, 4500L, 6400L)
+        private val FULL_ISO = (0..13).map { 50L shl it }.toSet()
+        private val FULL_SHUTTER = setOf(
+            "1/32000", "1/16000", "1/8000", "1/4000", "1/2000", "1/1000", "1/500", "1/250", "1/125", "1/60",
+            "1/30", "1/15", "1/8", "1/4", "1/2", "1\"", "2\"", "4\"", "8\"", "15\"", "30\"", "60\"", "120\"",
+            "240\"", "480\"", "900\"",
         )
 
         /** f-number in hundredths: 280 → 2.8, 1100 → 11, 95 → 0.95. */
