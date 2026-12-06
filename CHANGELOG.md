@@ -21,6 +21,7 @@
 - 相机 tab: the download menu lists only the formats the selected files have, with a count per format; filter and selection survive switching tabs.
 - 遥控 tab: the shutter flash and vibration come only when the camera took the picture; a refusal stays by the shutter button. Files still waiting to download are counted while live view is on.
 - 遥控 tab: when the camera has no live view, the page says so without a spinner.
+- 遥控 tab: the one-line explanation under each setting panel is gone.
 
 ### Fixed
 - Bluetooth pairing and receive-while-off carry on after the permission prompt instead of needing a second tap.

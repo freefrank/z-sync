@@ -176,10 +176,12 @@ fun SettingsScreen(act: MainActivity, app: App) {
                 confirmButton = {
                     TextButton(onClick = {
                         confirmReset = false
-                        val at = app.engine.resetNewSinceNow()
-                        Toast.makeText(
-                            act, at?.let { "已重设：${prettyStamp(it)} 之后拍的才算新照片" } ?: "相机没连上，没有重设", Toast.LENGTH_LONG,
-                        ).show()
+                        scope.launch {
+                            val at = withContext(Dispatchers.IO) { app.engine.resetNewSinceNow() }
+                            Toast.makeText(
+                                act, at?.let { "已重设：${prettyStamp(it)} 之后拍的才算新照片" } ?: "相机没连上，没有重设", Toast.LENGTH_LONG,
+                            ).show()
+                        }
                     }) { Text("重设") }
                 },
                 dismissButton = { TextButton(onClick = { confirmReset = false }) { Text("取消") } },
@@ -326,6 +328,8 @@ private fun AutoSaveField(
     var saved by remember { mutableStateOf(value) }
     var show by remember { mutableStateOf(false) }
     var justSaved by remember { mutableStateOf(false) }
+    // onFocusChanged also reports "not focused" when the field first appears: ignore that one.
+    var hadFocus by remember { mutableStateOf(false) }
     val focus = LocalFocusManager.current
     fun commit() {
         val v = clean(text)
@@ -350,7 +354,7 @@ private fun AutoSaveField(
     OutlinedTextField(
         text, { text = it; justSaved = false },
         label = { Text(label) }, singleLine = true,
-        modifier = Modifier.fillMaxWidth().onFocusChanged { if (!it.isFocused) commit() },
+        modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) hadFocus = true else if (hadFocus) commit() },
         supportingText = if (justSaved) ({ Text("已保存") }) else null,
         visualTransformation = if (password && !show) PasswordVisualTransformation() else VisualTransformation.None,
         trailingIcon = if (password) ({

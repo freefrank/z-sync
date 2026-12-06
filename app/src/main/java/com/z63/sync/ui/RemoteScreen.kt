@@ -647,10 +647,6 @@ private fun ValuePanel(c: Control, st: Remote.State, remote: Remote) {
                 )
             }
         }
-        Text(
-            c.hint, Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
-            color = Dim, style = MaterialTheme.typography.bodySmall, maxLines = 2,
-        )
         Spacer(Modifier.height(6.dp))
         when {
             options.isEmpty() ->
