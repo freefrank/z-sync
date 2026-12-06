@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.1] - 2026-12-06
+
+### Fixed
+- Bluetooth mode: when the phone is still on the camera's hotspot and the camera closes the Wi-Fi connection, the next attempt asks the camera for Wi-Fi over Bluetooth instead of retrying the same hotspot over and over.
+- 遥控 tab: when the camera refuses the shutter and live view is 16:9, the message says the camera may be set to video and asks to switch it to photo.
+
 ## [0.8.0] - 2026-12-05
 
 ### Added
