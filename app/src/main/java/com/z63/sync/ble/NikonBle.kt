@@ -374,14 +374,15 @@ class NikonBle(private val ctx: Context) {
                 return openOnce(device)
             } catch (e: GattUnavailable) {
                 LogBook.w("ble", "蓝牙连接第 $attempt 次失败（${e.detail}）")
-                if (attempt == CONNECT_TRIES) throw e
+                // A camera that never answers is gone; only a quick refusal is worth another try.
+                if (attempt == CONNECT_TRIES || e.timedOut) throw e
                 delay(2_000)
             }
         }
         error("unreachable")
     }
 
-    private class GattUnavailable(val detail: String) : java.io.IOException("无法连接相机蓝牙服务")
+    private class GattUnavailable(val detail: String, val timedOut: Boolean) : java.io.IOException("无法连接相机蓝牙服务")
 
     private suspend fun openOnce(device: BluetoothDevice): Link {
         var why = "超时"
@@ -440,7 +441,7 @@ class NikonBle(private val ctx: Context) {
         if (!ok) {
             runCatching { g.disconnect() }
             runCatching { g.close() }
-            throw GattUnavailable(why)
+            throw GattUnavailable(why, timedOut = why == "超时")
         }
         val link = Link(g, ops, notes, gone)
         try {

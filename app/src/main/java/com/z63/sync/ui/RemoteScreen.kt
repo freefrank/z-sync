@@ -132,6 +132,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 private val TIMERS = listOf(0, 2, 3, 5, 10)
@@ -197,11 +199,13 @@ fun RemoteScreen(app: App, onConnect: () -> Unit) {
             val density = LocalDensity.current
             var panelHeight by remember { mutableIntStateOf(0) }
             val panelDp = with(density) { panelHeight.toDp() }
-            val frame = remote.view.collectAsState().value.frame
+            val aspect by remember(remote) {
+                remote.view.map { v -> v.frame?.let { it.width.toFloat() / it.height } }.distinctUntilChanged()
+            }.collectAsState(initial = null)
             // Centred; an open value panel pushes a landscape picture up just enough to stay clear.
             val lift by animateDpAsState(
-                if (shown != null && frame != null) {
-                    Fit.lift(maxWidth.value, maxHeight.value, frame.width.toFloat() / frame.height, panelDp.value).dp
+                if (shown != null && aspect != null) {
+                    Fit.lift(maxWidth.value, maxHeight.value, aspect!!, panelDp.value).dp
                 } else 0.dp,
                 spring(stiffness = Spring.StiffnessMediumLow), label = "lift",
             )
