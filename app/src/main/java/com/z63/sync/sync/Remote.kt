@@ -118,6 +118,7 @@ class Remote(private val engine: SyncEngine) {
         scope.launch {
             ctl.withLock {
                 if (job?.isActive == true) return@withLock
+                LogBook.i("remote", "遥控页打开")
                 engine.holdTransfers = true
                 engine.eventTap = ::onEvent
                 loggedReply = false
@@ -134,6 +135,7 @@ class Remote(private val engine: SyncEngine) {
             ctl.withLock {
                 val j = job ?: return@withLock
                 job = null
+                LogBook.i("remote", "遥控页关闭")
                 timerJob?.cancel()
                 timerJob = null
                 j.cancelAndJoin()
@@ -500,6 +502,8 @@ class Remote(private val engine: SyncEngine) {
                 if (changes.any { it.first == Control.AUTO_ISO }) runCatching { describe(v, Control.ISO) }
                 // After a refusal, show the camera's values again for what was not sent.
                 if (failed) changes.forEach { (c, x) -> if (latest.remove(c, x)) runCatching { describe(v, c) } }
+                // The read-back can fail too (live view restarting); the frame loop reads again.
+                if (failed) reloadControls = true
                 if (!failed && done != null) notify(done)
             }
         }

@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- 遥控 tab: 亮度, ISO, 光圈 and 快门 are set with a ruler dial that ticks on the hand for each value and more firmly on whole stops. The value is sent once the dial stops; a refused value turns the dial back.
+- Log: each failed Wi-Fi handshake attempt records the step it was on and how long it took; opening and leaving the 遥控 tab is logged.
+
+### Changed
+- 遥控 tab: the top bar is gone. Mode, battery, shots remaining and the last shot sit over the picture's top edge, and 构图线, the spiral corner, 旋转 and 定时 moved next to the shutter button. The picture is top-aligned and the controls take less height, so a portrait picture fills most of the screen.
+- 遥控 tab: 构图线 cycles through off, thirds and spiral with each tap.
+- 亮度 shows whole stops without a decimal ("+1" instead of "+1.0"), with the current value in large type.
+
 ## [0.7.0] - 2026-12-05
 
 ### Added

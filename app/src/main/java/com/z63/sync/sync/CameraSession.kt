@@ -247,6 +247,7 @@ class CameraSession private constructor(
                 if (i > 0) delay(600L * i)
                 val c = PtpIpClient(host, port, guid = guid, friendlyName = name, socketFactory = factory)
                 c.onEvent = onEvent
+                val t0 = System.currentTimeMillis()
                 try {
                     c.connect(withEvents)
                     if (withEvents) runCatching { c.probe() }
@@ -263,9 +264,16 @@ class CameraSession private constructor(
                     return CameraSession(c, info, host)
                 } catch (e: InitFailException) {
                     c.close()
+                    LogBook.w("engine", "握手第 ${i + 1} 次：相机拒绝（${c.stage}，${System.currentTimeMillis() - t0} ms）")
                     throw e // identity not trusted; retrying does not help
                 } catch (e: Throwable) {
                     c.close()
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    LogBook.w(
+                        "engine",
+                        "握手第 ${i + 1} 次失败：${c.stage}，${System.currentTimeMillis() - t0} ms，" +
+                            "${e.javaClass.simpleName} ${e.message.orEmpty()}",
+                    )
                     last = e
                 }
             }
