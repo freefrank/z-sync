@@ -435,7 +435,10 @@ class SyncEngine(
         LinkMode.BLE -> {
             // Over BLE the camera turns its Wi-Fi access point on and hands us the credentials
             // (encrypted with the LSS session key); originals then go over that hotspot.
-            link.findWifiOrNull()?.let { return it }
+            link.findWifiOrNull()?.let {
+                LogBook.i("engine", "蓝牙模式：手机已连着相机热点，直接用 Wi-Fi")
+                return it
+            }
             if (ble.saved() == null) throw java.io.IOException("请先在设置里完成蓝牙配对")
             // Right after the user starts or retries, look hard; unattended retries scan at low power.
             val lowPower = !eager

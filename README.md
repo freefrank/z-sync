@@ -11,8 +11,8 @@ Z Sync copies photos from a Nikon Z camera (developed for the Z6III) to an Andro
 | Wi-Fi, same router (STA) | Verified on a Nikon Z6III, firmware 1.10 and 2.01 |
 | Wi-Fi, camera hotspot (AP) | Verified on a Nikon Z6III, firmware 1.10 |
 | Bluetooth (LSS pairing, camera Wi-Fi on request, receive while camera is off) | Implemented; not yet verified on a real camera |
-| Remote tab: live view, shutter, tap to focus, shooting settings (including auto ISO) | Verified on a Nikon Z6III |
-| Remote tab: self-timer, grid, portrait turn | Tested against a simulated camera only |
+| Remote tab: live view, shutter, tap to focus, setting the aperture | Verified on a Nikon Z6III |
+| Remote tab: other shooting settings, self-timer, grid, portrait turn | Tested against a simulated camera only |
 
 If something fails with your body or firmware, export the log (Log tab) and open an issue.
 

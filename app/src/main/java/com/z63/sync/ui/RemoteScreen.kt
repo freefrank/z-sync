@@ -125,7 +125,10 @@ import com.z63.sync.data.GridStyle
 import com.z63.sync.ptp.Control
 import com.z63.sync.sync.Guides
 import com.z63.sync.sync.Remote
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 private val TIMERS = listOf(0, 2, 3, 5, 10)
@@ -601,7 +604,10 @@ private fun ValuePanel(c: Control, st: Remote.State, remote: Remote) {
         ?: c.format(s.code, s.desc.current)
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp))
-            .background(Panel.copy(alpha = 0.92f)).padding(top = 10.dp, bottom = 8.dp),
+            .background(Panel.copy(alpha = 0.92f))
+            // Taps on the panel must not reach the picture under it (that would refocus).
+            .pointerInput(Unit) { detectTapGestures { } }
+            .padding(top = 10.dp, bottom = 8.dp),
     ) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(c.label, color = Dim, style = MaterialTheme.typography.bodyMedium)
@@ -692,7 +698,12 @@ private fun Dial(options: List<Option>, selected: Int, onPoint: (Int) -> Unit, o
             if (t || selected < 0) return@collect
             val wait = 900 - (System.currentTimeMillis() - releasedAt)
             if (pos.value.roundToInt() != selected && wait > 0) delay(wait)
-            if (!touching) pos.animateTo(selected.toFloat(), spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow))
+            // A touch stops this animation; keep following afterwards.
+            if (!touching) try {
+                pos.animateTo(selected.toFloat(), spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow))
+            } catch (e: CancellationException) {
+                currentCoroutineContext().ensureActive()
+            }
         }
     }
     val opts by rememberUpdatedState(options)
@@ -716,7 +727,10 @@ private fun Dial(options: List<Option>, selected: Int, onPoint: (Int) -> Unit, o
         if (target != current) pickNow(target)
     }
 
-    val labelStyle = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Medium)
+    val labels = remember(options.map { it.label }) {
+        val style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Medium)
+        options.map { if (it.major) measurer.measure(it.label, style) else null }
+    }
     Canvas(
         Modifier.fillMaxWidth().height(60.dp)
             .pointerInput(last) {
@@ -751,7 +765,7 @@ private fun Dial(options: List<Option>, selected: Int, onPoint: (Int) -> Unit, o
         val base = size.height - 4.dp.toPx()
         val from = floor(pos.value - cx / step).toInt().coerceAtLeast(0)
         val to = ceil(pos.value + cx / step).toInt().coerceAtMost(last)
-        var labelEnd = Float.NEGATIVE_INFINITY
+        val numbered = ArrayList<Pair<Float, Int>>()
         for (i in from..to) {
             val o = options[i]
             val x = cx + (i - pos.value) * step
@@ -763,16 +777,20 @@ private fun Dial(options: List<Option>, selected: Int, onPoint: (Int) -> Unit, o
                 Offset(x, base - h), Offset(x, base),
                 strokeWidth = if (o.major) 2.dp.toPx() else 1.5.dp.toPx(), cap = StrokeCap.Round,
             )
-            if (o.major) {
-                val t = measurer.measure(o.label, labelStyle)
-                val left = x - t.size.width / 2f
-                // Skip a number that would run into the previous one (cameras set to whole stops).
-                if (left > labelEnd + 6.dp.toPx()) {
-                    val near = abs(x - cx) < step / 2
-                    drawText(t, color = if (near) Accent else Color.White, topLeft = Offset(left, 0f), alpha = fade)
-                    labelEnd = left + t.size.width
-                }
-            }
+            if (o.major) numbered += x to i
+        }
+        // Numbers nearest the needle first; one that would run into a drawn one is left out.
+        val gap = 6.dp.toPx()
+        val drawn = ArrayList<ClosedFloatingPointRange<Float>>()
+        numbered.sortedBy { abs(it.first - cx) }.forEach { (x, i) ->
+            val t = labels.getOrNull(i) ?: return@forEach
+            val left = x - t.size.width / 2f
+            val span = left - gap..left + t.size.width + gap
+            if (drawn.any { it.start < span.endInclusive && span.start < it.endInclusive }) return@forEach
+            drawn += span
+            val fade = (1f - (abs(x - cx) / cx).let { it * it } * 0.85f).coerceIn(0.12f, 1f)
+            val near = abs(x - cx) < step / 2
+            drawText(t, color = if (near) Accent else Color.White, topLeft = Offset(left, 0f), alpha = fade)
         }
         drawLine(Accent, Offset(cx, 20.dp.toPx()), Offset(cx, size.height), strokeWidth = 3.dp.toPx(), cap = StrokeCap.Round)
     }
