@@ -582,8 +582,11 @@ class SyncEngine(
         })
         val ep = acquire(settings) ?: throw NotFound(
             when (settings.mode) {
-                LinkMode.STA -> "局域网中未找到相机（确认相机已连上同一路由器，或在设置里填写相机 IP）"
-                else -> "未连上相机 Wi-Fi（确认相机已开启 Wi-Fi 热点，或在设置里填写 SSID）"
+                LinkMode.STA -> if (settings.staHost.isNotBlank()) "${settings.staHost} 上没有找到相机。确认相机开着、连在同一个 Wi-Fi，IP 没变。"
+                    else "局域网里没有找到相机。确认相机连在和手机相同的 Wi-Fi 上，或在设置里填相机 IP。"
+                LinkMode.AP -> if (settings.apSsid.isNotBlank()) "没连上相机 Wi-Fi ${settings.apSsid}。确认相机的 Wi-Fi 开着。"
+                    else "没连上相机 Wi-Fi。请在手机 Wi-Fi 里连上相机，或在设置里填相机 Wi-Fi 名称。"
+                LinkMode.BLE -> "没连上相机 Wi-Fi。确认相机开着、在手机附近。"
             }
         )
         LogBook.i("engine", "相机地址 ${ep.host}（${ep.via}）")

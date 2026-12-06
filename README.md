@@ -14,7 +14,7 @@ Z Sync copies photos from a Nikon Z camera (developed for the Z6III) to an Andro
 | Remote tab: live view, shutter, tap to focus, setting the aperture | Verified on a Nikon Z6III |
 | Remote tab: other shooting settings, self-timer, grid, portrait turn | Tested against a simulated camera only |
 
-If something fails with your body or firmware, export the log (Settings → 日志与记录 → 查看日志) and open an issue.
+If something fails with your body or firmware, export the log (Settings → 排查问题 → 查看日志) and open an issue.
 
 ## Features
 
@@ -86,16 +86,20 @@ Download the APK from [Releases](../../releases). Requires Android 10 (API 29) o
 
 | Setting | What it does |
 |---|---|
-| 自动同步哪些文件 | Multi-select: 2MP, 8MP, 原片 (JPEG/HEIF), RAW, 视频. 2MP and 8MP exclude each other. |
+| 自动同步哪些文件 | 缩小副本: 不要 / 2MP / 8MP (one choice). 原文件: any of JPEG/HEIF, RAW, 视频. At least one kind stays on. |
 | 只同步新拍的照片 / 同步卡上全部照片 | Scope. A pick you switch on later applies only to shots taken after that (not in "whole card" mode). |
+| 从现在起才算“新照片” | Needs a connected camera. After a confirmation, shots already on that camera's card no longer count as new. Other cameras keep their own starting point. |
 | 保存位置 | System gallery folder under `Pictures/` (no storage permission needed), or a folder you choose (SD card, USB drive). |
 | 按拍摄日期 / 按类型分文件夹 | Optional subfolders. |
-| 并行连接数 | 1 to 4 Wi-Fi links. |
-| 相机热点 SSID / 密码 | Used to join the camera hotspot. Leave SSID empty to use the hotspot the phone is already on. |
-| 相机 IP | Optional. Leave empty to find the camera automatically. |
-| 相机关机后经蓝牙接收照片 | Receive while the camera is off. Choose 2MP preview or original. |
-| 保持唤醒 / 开机自动同步 / 关闭电池优化 | Background behaviour. The wake lock is held only while a camera is connected. |
+| Connection settings | Only the mode chosen on the 同步 tab is shown; 其他连接方式的设置 opens the rest. Text fields save on their own when you press Done, move to another field or leave the page. |
+| 相机 IP / 同时用几条连接下载 | Same router: optional camera IP (empty finds the camera automatically) and 1 to 4 Wi-Fi links. |
+| 相机 Wi-Fi 名称 / 密码 | Camera hotspot. Leave the name empty to use the hotspot the phone is already on. |
+| 相机关机后用蓝牙接收照片 | Receive while the camera is off. Choose 小图 or 原图. |
+| 蓝牙配对 | Pairs the camera, shows whether Bluetooth wake-up and receive-while-off are ready, and asks before 忘记相机. |
+| 传输时不让手机休眠 / 开机自动同步 / 关闭电池优化 | Background behaviour. The wake lock is held only while a camera is connected. |
 | 版本 | Version, build number and 检查更新. |
+| 排查问题 | 查看日志, 上传日志 and automatic upload after errors. |
+| 传输记录 | Count of recorded transfers and 清除传输记录. |
 
 ### Auto sync and resized copies
 
@@ -116,7 +120,7 @@ Download the APK from [Releases](../../releases). Requires Android 10 (API 29) o
 
 `server/log-worker` is a small Cloudflare Worker with KV storage. It does two jobs:
 
-1. **Log upload.** Settings → 日志与记录 uploads the log on request, and the app uploads on its own after a connection error (at most every 10 minutes) and after a crash. Logs are kept 30 days. Turn automatic upload off in Settings.
+1. **Log upload.** Settings → 排查问题 uploads the log on request, and the app uploads on its own after a connection error (at most every 10 minutes) and after a crash. Logs are kept 30 days. Turn automatic upload off in Settings.
 2. **Update service for 0.4.0.** 0.4.0 checks this worker for updates; later versions read GitHub releases directly. To offer a release to 0.4.0, publish it from your machine with `scripts/publish-update.sh vX.Y.Z` (needs `gh` and `publishToken` in `~/.android/zsync-release.properties`).
 
 | Method and path | Token | Purpose |

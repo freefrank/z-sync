@@ -89,7 +89,7 @@ fun SyncScreen(act: MainActivity, app: App, onShowFailed: () -> Unit, onOpenSett
                 ) { Text(label) }
             }
         }
-        Text(modeHint(settings), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        modeHint(settings)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         if (settings.mode == LinkMode.BLE && ble !is NikonBle.State.Paired) {
             OutlinedButton(onClick = onOpenSettings) { Text("去设置里蓝牙配对") }
         }
@@ -119,7 +119,7 @@ fun SyncScreen(act: MainActivity, app: App, onShowFailed: () -> Unit, onOpenSett
         }
 
         StatusCard(st)
-        if (st.running && st.problem != null) ProblemCard(act, app, st)
+        if (st.running && st.problem != null) ProblemCard(act, st)
         if (st.failedFiles.isNotEmpty()) FailedCard(act, app, st, onShowFailed)
 
         // Controls
@@ -127,7 +127,7 @@ fun SyncScreen(act: MainActivity, app: App, onShowFailed: () -> Unit, onOpenSett
             Button(
                 onClick = { SyncService.start(act, SyncService.ACTION_WATCH) },
                 modifier = Modifier.fillMaxWidth().height(52.dp),
-            ) { Text("开始常驻同步（自动接收新照片）") }
+            ) { Text("开始常驻同步") }
             OutlinedButton(
                 onClick = { SyncService.start(act, SyncService.ACTION_ONCE) },
                 modifier = Modifier.fillMaxWidth(),
@@ -144,17 +144,14 @@ fun SyncScreen(act: MainActivity, app: App, onShowFailed: () -> Unit, onOpenSett
             }
         }
         if (settings.mode == LinkMode.AP) {
-            TextButton(onClick = { act.openWifiSettings() }) { Text("打开系统 Wi-Fi 设置连接相机热点") }
+            TextButton(onClick = { act.openWifiSettings() }) { Text("打开手机 Wi-Fi 设置") }
         }
 
         if (!act.isIgnoringBatteryOptimizations()) {
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+            Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
                 Column(Modifier.padding(14.dp)) {
                     Text("建议关闭电池优化", fontWeight = FontWeight.SemiBold)
-                    Text(
-                        "否则系统可能在息屏后暂停传输。部分国产系统还需在“应用详情 → 耗电/后台”中允许后台运行和自启动。",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
+                    Text("否则息屏后可能停止传输。", style = MaterialTheme.typography.bodySmall)
                     Row {
                         TextButton(onClick = { act.requestIgnoreBatteryOptimizations() }) { Text("关闭电池优化") }
                         TextButton(onClick = { act.openAppDetails() }) { Text("应用详情") }
@@ -179,7 +176,8 @@ private fun StatusCard(st: SyncState) {
                 Spacer(Modifier.width(8.dp))
                 st.camera?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             }
-            Text(st.message, style = MaterialTheme.typography.bodyMedium)
+            // While waiting to retry, the problem card below already says why.
+            if (st.problem == null || st.phase != Phase.RETRY_WAIT) Text(st.message, style = MaterialTheme.typography.bodyMedium)
             if (st.via != null && st.running && st.connections > 0) {
                 Text(
                     "${st.via} · ${st.connections} 条连接" + if (st.speed > 0) " · ${Notifier.fmtSpeed(st.speed)}" else "",
@@ -205,7 +203,7 @@ private fun StatusCard(st: SyncState) {
 
 /** Why the connection keeps failing and what to do, instead of an endless "connecting". */
 @Composable
-private fun ProblemCard(act: MainActivity, app: App, st: SyncState) {
+private fun ProblemCard(act: MainActivity, st: SyncState) {
     val scope = rememberCoroutineScope()
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(st.retryAt) {
@@ -228,18 +226,15 @@ private fun ProblemCard(act: MainActivity, app: App, st: SyncState) {
             } else if (st.phase == Phase.CONNECTING) {
                 Text("正在重试…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { app.engine.rescan() }) { Text("立即重试") }
-                if (LogUploader.configured) {
-                    TextButton(enabled = !uploading, onClick = {
-                        uploading = true
-                        scope.launch {
-                            val r = LogUploader.upload("manual")
-                            uploading = false
-                            Toast.makeText(act, r.fold({ "日志已上传" }, { "上传失败：${it.message}" }), Toast.LENGTH_LONG).show()
-                        }
-                    }) { Text(if (uploading) "正在上传…" else "上传日志给开发者") }
-                }
+            if (LogUploader.configured) {
+                TextButton(enabled = !uploading, onClick = {
+                    uploading = true
+                    scope.launch {
+                        val r = LogUploader.upload("manual")
+                        uploading = false
+                        Toast.makeText(act, r.fold({ "日志已上传" }, { "上传失败：${it.message}" }), Toast.LENGTH_LONG).show()
+                    }
+                }) { Text(if (uploading) "正在上传…" else "上传日志") }
             }
         }
     }
@@ -288,11 +283,10 @@ private fun Stat(label: String, v: Int) {
     }
 }
 
-private fun modeHint(s: AppSettings) = when (s.mode) {
-    LinkMode.AP -> "相机：网络菜单 → 连接智能设备 → Wi-Fi 连接（相机作为热点）。" +
-        if (s.apSsid.isBlank()) "可在设置里填写相机 SSID/密码，App 会自动连接；否则请先在系统 Wi-Fi 里连上相机。" else "将自动连接 ${s.apSsid}。"
-    LinkMode.STA -> "相机：网络菜单 → 连接到计算机 → 新建配置，连上与手机相同的路由器。首次连接需在 App 与相机上核对验证码。"
-    LinkMode.BLE -> "用蓝牙找到开机的相机并让它打开 Wi-Fi，照片走相机的 Wi-Fi 传，不用在相机上操作。需要先在设置里蓝牙配对。"
+private fun modeHint(s: AppSettings): String? = when (s.mode) {
+    LinkMode.AP -> "相机上：网络菜单 → 连接智能设备 → Wi-Fi 连接" + if (s.apSsid.isBlank()) "，再在手机 Wi-Fi 里连上相机" else ""
+    LinkMode.STA -> "相机上：网络菜单 → 连接到计算机，连上和手机相同的 Wi-Fi"
+    LinkMode.BLE -> null
 }
 
 private fun phaseLabel(p: Phase) = when (p) {

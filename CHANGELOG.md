@@ -2,8 +2,30 @@
 
 ## [Unreleased]
 
+### Added
+- 同步 tab: when connecting fails, a card says why in plain words, counts the failed attempts, shows when it retries and offers 上传日志.
+- 同步 tab: files that could not be saved are listed with the reason, with 全部重试 and a link to them on the 相机 tab. "同步完成" now says how many files were not saved.
+- 同步 tab: switching the connection mode while syncing asks first, then reconnects the new way.
+- 相机 tab: tells apart not connected, connecting, reading the card and an empty card; when the camera is away it shows what was read last time.
+- 相机 tab: a 没保存 filter for files that failed.
+- 设置: confirmations before 从现在起才算“新照片” and 忘记相机; 重新试多条连接 says what it did.
+
 ### Changed
-- The 日志 tab is gone from the bottom bar: the log opens from 设置 → 日志与记录 (查看日志), which also has 上传日志.
+- The 日志 tab is gone from the bottom bar: the log opens from 设置 → 排查问题.
+- 设置: text fields save on their own; the 保存 buttons are gone.
+- 设置: 缩小副本 is one choice (不要 / 2MP / 8MP) next to the 原文件 choices (JPEG/HEIF, RAW, 视频).
+- 设置: only the connection settings of the current mode are shown; the others fold away.
+- 设置: 日志与记录 is split into 排查问题 and 传输记录; most explanations under options are gone and labels are shorter.
+- 设置: the Bluetooth pairing section shows whether Bluetooth wake-up and receive-while-off are ready.
+- 从现在起才算“新照片” needs a connected camera and changes only that camera.
+- 相机 tab: the download menu lists only the formats the selected files have, with a count per format; filter and selection survive switching tabs.
+- 遥控 tab: the shutter flash and vibration come only when the camera took the picture; a refusal stays by the shutter button. Files still waiting to download are counted while live view is on.
+- 遥控 tab: when the camera has no live view, the page says so without a spinner.
+
+### Fixed
+- Bluetooth pairing and receive-while-off carry on after the permission prompt instead of needing a second tap.
+- 相机 tab: thumbnails no longer show the wrong picture after a card swap.
+- 相机 tab: downloading a large selection no longer searches the whole card list once per file.
 
 ## [0.8.1] - 2026-12-06
 

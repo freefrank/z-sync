@@ -244,10 +244,6 @@ private fun EmptyState(st: SyncState, onConnect: () -> Unit) {
         when {
             !st.running -> {
                 Text("还没连上相机", style = MaterialTheme.typography.titleMedium)
-                Text(
-                    "连上后，这里会列出相机存储卡上的照片和视频，可以挑着下载。",
-                    Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
-                )
                 Button(onClick = onConnect, modifier = Modifier.padding(top = 16.dp)) { Text("开始同步并连接相机") }
             }
             st.connections == 0 -> {
@@ -299,7 +295,7 @@ private fun DownloadButton(app: App, enabled: Boolean, label: String, handles: (
             SyncEngine.DOWNLOAD_PICKS.forEach { pick ->
                 val n = p.perPick[pick] ?: return@forEach
                 DropdownMenuItem(
-                    text = { Text(pickLabel(pick, detail = true) + if (count > 1) " · $n 个" else "") },
+                    text = { Text(pickLabel(pick) + if (count > 1) " · $n 个" else "") },
                     onClick = { plan = null; onPick(pick) },
                 )
             }
@@ -307,9 +303,9 @@ private fun DownloadButton(app: App, enabled: Boolean, label: String, handles: (
     }
 }
 
-private fun pickLabel(p: Pick, detail: Boolean = false) = when (p) {
-    Pick.MP2 -> if (detail) "2MP 小图（1920 像素）" else "2MP 小图"
-    Pick.MP8 -> if (detail) "8MP（3840 像素）" else "8MP 小图"
+private fun pickLabel(p: Pick) = when (p) {
+    Pick.MP2 -> "2MP 小图"
+    Pick.MP8 -> "8MP 小图"
     Pick.ORIGINAL -> "原片 JPEG/HEIF"
     Pick.RAW -> "RAW"
     Pick.VIDEO -> "原视频"
