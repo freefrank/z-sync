@@ -57,6 +57,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
@@ -123,6 +124,7 @@ import com.z63.sync.App
 import com.z63.sync.data.AppSettings
 import com.z63.sync.data.GridStyle
 import com.z63.sync.ptp.Control
+import com.z63.sync.sync.Fit
 import com.z63.sync.sync.Guides
 import com.z63.sync.sync.Remote
 import com.z63.sync.sync.SyncState
@@ -130,6 +132,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 private val TIMERS = listOf(0, 2, 3, 5, 10)
@@ -192,11 +196,23 @@ fun RemoteScreen(app: App, onConnect: () -> Unit) {
     Column(Modifier.fillMaxSize().background(Color.Black)) {
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
             val boxAspect = maxWidth / maxHeight
+            val density = LocalDensity.current
+            var panelHeight by remember { mutableIntStateOf(0) }
+            val panelDp = with(density) { panelHeight.toDp() }
+            val aspect by remember(remote) {
+                remote.view.map { v -> v.frame?.let { it.width.toFloat() / it.height } }.distinctUntilChanged()
+            }.collectAsState(initial = null)
+            // Centred; an open value panel pushes a landscape picture up just enough to stay clear.
+            val lift by animateDpAsState(
+                if (shown != null && aspect != null) {
+                    Fit.lift(maxWidth.value, maxHeight.value, aspect!!, panelDp.value).dp
+                } else 0.dp,
+                spring(stiffness = Spring.StiffnessMediumLow), label = "lift",
+            )
             when {
                 st.offline -> Offline(sync, onConnect)
                 st.problem != null && !st.live -> Problem(st.problem!!, waiting = !st.unsupported)
-                // Top-aligned, so the room left under a landscape picture holds the dial.
-                else -> Picture(remote, prefs, boxAspect, blink.value, Modifier.align(Alignment.TopCenter)) { open = null }
+                else -> Picture(remote, prefs, boxAspect, blink.value, Modifier.offset(y = -lift)) { open = null }
             }
             if (st.connecting && !st.live) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -221,7 +237,6 @@ fun RemoteScreen(app: App, onConnect: () -> Unit) {
             // The value panel floats over the bottom, so the picture never jumps.
             var lastShown by remember { mutableStateOf(Control.EV) }
             shown?.let { lastShown = it }
-            var panelHeight by remember { mutableIntStateOf(0) }
             androidx.compose.animation.AnimatedVisibility(
                 visible = shown != null,
                 modifier = Modifier.align(Alignment.BottomCenter).onSizeChanged { panelHeight = it.height },
@@ -234,7 +249,6 @@ fun RemoteScreen(app: App, onConnect: () -> Unit) {
                     label = "panel",
                 ) { c -> ValuePanel(c, st, remote) }
             }
-            val density = LocalDensity.current
             val noticeLift by animateDpAsState(
                 if (shown != null) with(density) { panelHeight.toDp() } + 12.dp else 12.dp,
                 tween(220), label = "noticeLift",

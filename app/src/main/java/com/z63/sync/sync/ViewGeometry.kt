@@ -47,6 +47,18 @@ object Turn {
     }
 }
 
+/** Fitting the picture into the room above the controls. */
+object Fit {
+    /**
+     * How far to raise a picture of [aspect] (width / height), centred in a [boxW] × [boxH] box,
+     * so a panel [panel] tall at the bottom of the box does not cover it. Never past the top.
+     */
+    fun lift(boxW: Float, boxH: Float, aspect: Float, panel: Float): Float {
+        val below = (boxH - min(boxH, boxW / aspect)) / 2
+        return (panel - below).coerceIn(0f, below)
+    }
+}
+
 /** Composition guides drawn over live view, in picture fractions. */
 object Guides {
     private const val PHI = 1.618034f
