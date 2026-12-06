@@ -66,7 +66,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Autorenew
 import androidx.compose.material.icons.filled.BatteryFull
 import androidx.compose.material.icons.filled.GridOff
 import androidx.compose.material.icons.filled.GridOn
@@ -222,7 +221,7 @@ fun RemoteScreen(app: App, onConnect: () -> Unit) {
                 }
             }
             // Readings from a camera that is gone would only mislead.
-            if (!st.offline) Readings(st, Modifier.align(Alignment.TopStart))
+            if (!st.offline) Readings(st, Modifier.align(Alignment.TopStart), onRotate = { remote.rotate() })
             if (st.live && st.problem != null) {
                 Pill(st.problem!!, Modifier.align(Alignment.TopCenter).padding(top = 48.dp))
             } else if (st.live && sync.queued > 0) {
@@ -277,12 +276,7 @@ fun RemoteScreen(app: App, onConnect: () -> Unit) {
         )
         ActionRow(
             st, prefs,
-            onGrid = {
-                val next = GridStyle.entries[(prefs.remoteGrid.ordinal + 1) % GridStyle.entries.size]
-                upd { it.copy(remoteGrid = next) }
-            },
-            onCorner = { upd { it.copy(remoteSpiral = (it.remoteSpiral + 1) % 4) } },
-            onRotate = { remote.rotate() },
+            onGuides = { g, corner -> upd { it.copy(remoteGrid = g, remoteSpiral = corner ?: it.remoteSpiral) } },
             onTimer = { t -> upd { it.copy(remoteTimer = t) } },
             onShoot = { remote.shoot(prefs.remoteTimer) },
         )
@@ -462,7 +456,7 @@ private fun Pill(text: String, modifier: Modifier = Modifier, warn: Boolean = fa
 
 /** Mode, battery, shots left and the last shot, over the top edge of the picture. */
 @Composable
-private fun Readings(st: Remote.State, modifier: Modifier) {
+private fun Readings(st: Remote.State, modifier: Modifier, onRotate: () -> Unit) {
     val shade = TextStyle(color = Color.White, shadow = Shadow(Color.Black.copy(alpha = 0.8f), Offset(0f, 1f), 6f))
     Row(
         modifier.fillMaxWidth()
@@ -489,42 +483,30 @@ private fun Readings(st: Remote.State, modifier: Modifier) {
         AnimatedContent(st.lastShot, label = "shot", transitionSpec = { fadeIn() togetherWith fadeOut() }) {
             Text(it ?: "", style = shade.copy(color = Color(0xFFD8D8D8)), fontSize = 12.sp, maxLines = 1)
         }
+        if (st.live) {
+            Icon(
+                Icons.Default.ScreenRotation, "旋转",
+                Modifier.size(32.dp).clip(CircleShape).clickable(onClick = onRotate).padding(6.dp),
+                tint = Color.White,
+            )
+        }
     }
 }
 
-/** Everything the thumb needs, at the bottom: guides and spiral corner, shutter, turn and timer. */
+/** Everything the thumb needs, at the bottom: guides, shutter, timer. */
 @Composable
 private fun ActionRow(
     st: Remote.State,
     prefs: AppSettings,
-    onGrid: () -> Unit,
-    onCorner: () -> Unit,
-    onRotate: () -> Unit,
+    onGuides: (GridStyle, Int?) -> Unit,
     onTimer: (Int) -> Unit,
     onShoot: () -> Unit,
 ) {
     Row(
-        Modifier.fillMaxWidth().height(96.dp).padding(horizontal = 6.dp),
+        Modifier.fillMaxWidth().height(76.dp).padding(horizontal = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.SpaceEvenly) {
-            ActionButton(
-                if (prefs.remoteGrid == GridStyle.NONE) Icons.Default.GridOff else Icons.Default.GridOn,
-                if (prefs.remoteGrid == GridStyle.NONE) "构图线" else prefs.remoteGrid.label,
-                active = prefs.remoteGrid != GridStyle.NONE,
-                onClick = onGrid,
-            )
-            // A fixed slot, so the other buttons stay put when it comes and goes.
-            Box(Modifier.width(64.dp)) {
-                androidx.compose.animation.AnimatedVisibility(
-                    prefs.remoteGrid == GridStyle.SPIRAL,
-                    enter = fadeIn() + scaleIn(initialScale = 0.7f),
-                    exit = fadeOut() + scaleOut(targetScale = 0.7f),
-                ) {
-                    ActionButton(Icons.Default.Autorenew, "朝" + Guides.CORNERS[prefs.remoteSpiral % 4], onClick = onCorner)
-                }
-            }
-        }
+        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { GuidesButton(prefs, onGuides) }
         Shutter(
             enabled = st.countdown != null || (st.live && !st.shooting),
             busy = st.shooting,
@@ -532,26 +514,50 @@ private fun ActionRow(
             total = st.countdownTotal,
             onClick = onShoot,
         )
-        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.SpaceEvenly) {
-            ActionButton(Icons.Default.ScreenRotation, "旋转", enabled = st.live, onClick = onRotate)
-            TimerButton(prefs.remoteTimer, onTimer)
+        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { TimerButton(prefs.remoteTimer, onTimer) }
+    }
+}
+
+@Composable
+private fun GuidesButton(prefs: AppSettings, onPick: (GridStyle, Int?) -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    val g = prefs.remoteGrid
+    val corner = prefs.remoteSpiral % 4
+    Box {
+        ActionButton(
+            if (g == GridStyle.NONE) Icons.Default.GridOff else Icons.Default.GridOn,
+            when (g) {
+                GridStyle.NONE -> "构图线"
+                GridStyle.SPIRAL -> "螺旋" + Guides.CORNERS[corner]
+                else -> g.label
+            },
+            active = g != GridStyle.NONE,
+        ) { menu = true }
+        DropdownMenu(menu, onDismissRequest = { menu = false }, containerColor = MenuBg) {
+            DropdownMenuItem(text = { MenuText("关", g == GridStyle.NONE) }, onClick = { menu = false; onPick(GridStyle.NONE, null) })
+            DropdownMenuItem(text = { MenuText("三分线", g == GridStyle.THIRDS) }, onClick = { menu = false; onPick(GridStyle.THIRDS, null) })
+            Guides.CORNERS.forEachIndexed { i, name ->
+                DropdownMenuItem(
+                    text = { MenuText("黄金螺旋 · $name", g == GridStyle.SPIRAL && i == corner) },
+                    onClick = { menu = false; onPick(GridStyle.SPIRAL, i) },
+                )
+            }
         }
     }
 }
 
 @Composable
 private fun ActionButton(icon: ImageVector, label: String, active: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
-    val bg by animateColorAsState(if (active) Accent else PanelHi, tween(180), label = "actionBg")
-    val fg = if (active) Color.Black else Color.White
+    val fg by animateColorAsState(if (active) Accent else Color.White, tween(180), label = "actionFg")
     Column(
-        Modifier.width(64.dp).clip(RoundedCornerShape(14.dp)).clickable(enabled = enabled, onClick = onClick)
+        Modifier.width(72.dp).clip(RoundedCornerShape(14.dp)).clickable(enabled = enabled, onClick = onClick)
             .alpha(if (enabled) 1f else 0.35f).padding(vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Box(Modifier.size(42.dp).clip(CircleShape).background(bg), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(40.dp).clip(CircleShape).background(PanelHi), contentAlignment = Alignment.Center) {
             Icon(icon, null, Modifier.size(22.dp), tint = fg)
         }
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(3.dp))
         Text(label, color = if (active) Accent else Dim, fontSize = 11.sp, maxLines = 1)
     }
 }
@@ -884,7 +890,7 @@ private fun Shutter(enabled: Boolean, busy: Boolean, countdown: Int?, total: Int
             progress.snapTo(0f)
         }
     }
-    Box(Modifier.size(78.dp).scale(scale), contentAlignment = Alignment.Center) {
+    Box(Modifier.size(68.dp).scale(scale), contentAlignment = Alignment.Center) {
         Canvas(Modifier.fillMaxSize()) {
             val sw = 4.dp.toPx()
             drawCircle(Color.White, radius = size.minDimension / 2 - sw / 2, style = Stroke(sw))
@@ -897,7 +903,7 @@ private fun Shutter(enabled: Boolean, busy: Boolean, countdown: Int?, total: Int
             }
         }
         Box(
-            Modifier.size(62.dp).clip(CircleShape).background(fill)
+            Modifier.size(54.dp).clip(CircleShape).background(fill)
                 .clickable(interactionSource = press, indication = null, enabled = enabled, onClick = onClick),
             contentAlignment = Alignment.Center,
         ) {

@@ -58,7 +58,7 @@ Download the APK from [Releases](../../releases). Android 10 or later.
 - Needs the Sync tab connected over Wi-Fi. Live view runs only while the tab is open, and new downloads wait until you leave.
 - 亮度, ISO, aperture and shutter speed use a ruler dial; white balance uses buttons. A value goes to the camera when the dial stops; a refused value springs back.
 - Long-press a setting to reset it (亮度 to ±0, ISO and white balance to auto). Locked settings say why when tapped. Bulb and time are not offered.
-- 定时: 2, 3, 5 or 10 s self-timer. 构图线: off, thirds, golden spiral. 旋转 turns the picture by hand.
+- 定时: 2, 3, 5 or 10 s self-timer. 构图线: off, thirds, or a golden spiral into any corner. The rotate icon at the top right turns the picture by hand.
 - Tap the picture to focus there: green box when focused, red when not.
 - The shutter button shoots without refocusing. Feedback comes only when the camera takes the picture; a refusal shows by the button.
 
