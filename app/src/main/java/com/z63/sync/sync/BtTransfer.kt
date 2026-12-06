@@ -114,7 +114,7 @@ class BtTransfer(
                             lastFlags = ad.flags
                             LogBook.i("bt", "相机广播标志 0x%02X（深睡 ${ad.deepSleep}，待传 ${ad.autoTransfer}，协同等待 ${ad.btcCoopWait}）".format(ad.flags))
                         }
-                        (ad.autoTransfer || ad.btcCoopWait) && !wifiBusy()
+                        ad.autoTransfer && !wifiBusy()
                     }
                 }
             }

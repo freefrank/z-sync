@@ -1,0 +1,18 @@
+package com.z63.sync
+
+import com.z63.sync.ble.NikonBle
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** Flags seen from a Z6III, firmware 2.01. */
+class AdvertFlagsTest {
+    @Test fun idleCameraIsNotLeftToBluetooth() {
+        assertFalse(NikonBle.Advert.offWithPictures(0x1C)) // awake, empty transfer list
+        assertFalse(NikonBle.Advert.offWithPictures(0x1D)) // asleep, empty transfer list
+    }
+
+    @Test fun awakeWithPicturesGetsWifi() = assertFalse(NikonBle.Advert.offWithPictures(0x1E))
+
+    @Test fun asleepWithPicturesGoesToBluetooth() = assertTrue(NikonBle.Advert.offWithPictures(0x1F))
+}

@@ -74,6 +74,16 @@ class NikonBle(private val ctx: Context) {
         val autoTransfer get() = flags and 0x02 != 0
         val quickWake get() = flags and 0x08 != 0
         val btcCoopWait get() = flags and 0x10 != 0
+        /** Asleep or off with pictures for "upload while off": Bluetooth receive's turn, not Wi-Fi's. */
+        val offWithPictures get() = offWithPictures(flags)
+
+        companion object {
+            /**
+             * 0x10 is set on an idle camera too (0x1C awake, 0x1D asleep, both with an empty transfer
+             * list), so only 0x02 means pictures are waiting; 0x01 says the camera is asleep or off.
+             */
+            fun offWithPictures(flags: Int) = flags and 0x03 == 0x03
+        }
     }
 
     data class WifiCredentials(val ssid: String, val passphrase: String, val security: Int)
