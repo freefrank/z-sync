@@ -558,10 +558,10 @@ class SyncEngine(
             eager = false
             val ad = ble.findSaved(20_000, lowPower) ?: throw NotFound("蓝牙未发现相机（相机关机或不在附近）")
             LogBook.i("engine", "相机广播标志 0x%02X".format(ad.flags))
-            if (settings.btBackground && (ad.autoTransfer || ad.btcCoopWait) && bleYields < 3) {
-                // Probably switched off with pictures pending: Bluetooth receive handles that. The
-                // flag's meaning is unconfirmed (skipped items may keep it set), so after a few
-                // rounds Wi-Fi is asked for anyway.
+            if (settings.btBackground && ad.offWithPictures && bleYields < 3) {
+                // Asleep with pictures pending: Bluetooth receive handles that. Skipped items may
+                // keep the flag set, so after a few rounds Wi-Fi is asked for anyway. An awake
+                // camera always gets the Wi-Fi request.
                 bleYields++
                 throw NotFound("相机可能已关机，照片经蓝牙接收")
             }
