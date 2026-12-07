@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.9.3] - 2026-12-07
+
+### Fixed
+- Bluetooth: a sleeping or switched-off camera is woken first, and the app connects once it is awake. Receiving while off works again.
+- Bluetooth mode: asking for Wi-Fi and Bluetooth receive no longer reach for the camera at the same time. A switched-off camera with pictures waiting goes to Bluetooth receive.
+- Bluetooth mode: the phone leaves the camera's hotspot when it cannot use it.
+
+### Changed
+- When a VPN blocks the camera's Wi-Fi, the 同步 tab says so and asks to exclude Z Sync from the VPN. The app then waits 5 minutes or for 立即重试.
+- The log records the camera network, VPNs and the camera's power state.
+
 ## [0.9.2] - 2026-12-06
 
 ### Changed
