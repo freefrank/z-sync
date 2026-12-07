@@ -488,6 +488,11 @@ class SyncEngine(
     /** Next BLE-mode attempt follows a user action: scan at full power. */
     @Volatile private var eager = true
     private var bleYields = 0
+    /** BLE mode: Wi-Fi was asked for and the session is not open yet. Bluetooth receive keeps out. */
+    @Volatile var claimingWifi = false
+        private set
+    /** Called when an off camera with pictures is left to Bluetooth receive. */
+    var onYieldToBluetooth: () -> Unit = {}
     /**
      * BLE mode: the phone was still on the camera's hotspot (say, from an earlier hotspot-mode
      * session) and the camera kept closing the PTP/IP connection, as it does until it is asked
@@ -567,7 +572,17 @@ class SyncEngine(
             }
             bleYields = 0
             status(Phase.CONNECTING, "正在通过蓝牙请求相机开启 Wi-Fi…")
-            val wifi = ble.openWifi(ad)
+            claimingWifi = true
+            val wifi = try {
+                ble.openWifi(ad, yieldIfOff = settings.btBackground && bleYields < 3)
+            } catch (e: NikonBle.OffWithPictures) {
+                bleYields++
+                claimingWifi = false
+                onYieldToBluetooth()
+                throw NotFound(e.message ?: "相机已关机，照片经蓝牙接收")
+            } catch (e: NikonBle.NotAwake) {
+                throw NotFound(e.message ?: "相机没有醒来")
+            }
             status(Phase.CONNECTING, "相机 Wi-Fi 已开启，正在连接 ${wifi.ssid}…")
             link.acquireAp(wifi.ssid, wifi.passphrase, security = wifi.security)
         }
@@ -580,6 +595,14 @@ class SyncEngine(
             LinkMode.STA -> "正在局域网中查找相机…"
             LinkMode.BLE -> "正在连接相机…"
         })
+        try {
+            connectAndSyncClaimed(settings)
+        } finally {
+            claimingWifi = false
+        }
+    }
+
+    private suspend fun connectAndSyncClaimed(settings: AppSettings) = coroutineScope {
         val ep = acquire(settings) ?: throw NotFound(
             when (settings.mode) {
                 LinkMode.STA -> if (settings.staHost.isNotBlank()) "${settings.staHost} 上没有找到相机。确认相机开着、连在同一个 Wi-Fi，IP 没变。"
@@ -605,9 +628,14 @@ class SyncEngine(
                 skipBleShortcut = true
                 LogBook.i("engine", "相机不接受直连热点，下次先通过蓝牙请求相机开启 Wi-Fi")
             }
+            if (e !is CancellationException && settings.mode == LinkMode.BLE) {
+                // Don't keep the phone on a hotspot it could not use.
+                link.release()
+            }
             throw e
         }
         skipBleShortcut = false
+        claimingWifi = false
         openedThisAttempt = true
         _state.update { it.copy(problem = null, problemCount = 0, retryAt = 0) }
         s.allowAppMode = settings.mode == LinkMode.STA

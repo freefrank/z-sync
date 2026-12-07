@@ -101,7 +101,12 @@ class CameraLink(private val ctx: Context) {
     private fun holdRequest(request: NetworkRequest, cont: CancellableContinuation<Network?>) {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                LogBook.i("link", describe(network))
                 if (cont.isActive) cont.resume(network)
+            }
+
+            override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
+                if (blocked) LogBook.w("link", "系统禁止本应用使用相机 Wi-Fi（网络 $network）")
             }
 
             override fun onUnavailable() {
@@ -115,6 +120,16 @@ class CameraLink(private val ctx: Context) {
         heldCallback = cb
         cm.requestNetwork(request, cb)
         cont.invokeOnCancellation { }
+    }
+
+    /** What decides whether our sockets may use [n]: its capabilities and any VPN. */
+    fun describe(n: Network): String {
+        @Suppress("DEPRECATION")
+        val vpn = cm.allNetworks.mapNotNull { cm.getNetworkCapabilities(it) }
+            .filter { it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) }
+        val caps = cm.getNetworkCapabilities(n)
+        return "相机 Wi-Fi 网络 $n：$caps；VPN ${if (vpn.isEmpty()) "无" else vpn.size.toString() + " 个"}；" +
+            "后台数据限制 ${cm.restrictBackgroundStatus}"
     }
 
     /** Cheap check used while waiting for a switched-off camera: is its PTP/IP port open again? */

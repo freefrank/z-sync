@@ -53,4 +53,10 @@ class SettingsLogicTest {
         assertTrue(describeFailure(SocketTimeoutException("x"), false, LinkMode.STA).startsWith("相机没有回应"))
         assertTrue(describeFailure(EOFException("eof"), true, LinkMode.STA).startsWith("和相机的连接断了"))
     }
+
+    @Test fun refusedSocketIsNotBlamedOnTheCamera() {
+        val e = java.net.SocketException("Binding socket to network 478 failed: EPERM (Operation not permitted)")
+        val t = describeFailure(e, false, LinkMode.BLE)
+        assertTrue(t, t.startsWith("手机不让 Z Sync 使用相机 Wi-Fi"))
+    }
 }
