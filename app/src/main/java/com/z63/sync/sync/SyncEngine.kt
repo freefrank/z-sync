@@ -445,7 +445,14 @@ class SyncEngine(
                         LogBook.w("engine", "连接中断", err)
                         if (err !is LinkLost) LogUploader.auto(if (err is InitFailException) "initfail" else "error")
                     }
-                    if (err is InitFailException || err is NoSpace) {
+                    if (isRefusedByPhone(err)) {
+                        // Asking the camera for Wi-Fi again only wakes it; wait for the user.
+                        val vpn = link.vpnApplies()
+                        LogBook.w("engine", "手机拒绝使用相机网络（VPN ${if (vpn) "作用于本应用" else "未作用于本应用"}）")
+                        status(Phase.ERROR, if (vpn) "VPN 挡住了相机 Wi-Fi" else "手机不让 Z Sync 使用相机 Wi-Fi")
+                        backoff = 300_000L
+                        problem(describeFailure(err, openedThisAttempt, settings.mode, vpn), backoff)
+                    } else if (err is InitFailException || err is NoSpace) {
                         status(Phase.ERROR, err.message ?: "相机拒绝连接")
                         backoff = if (err is NoSpace) 300_000L else 30_000L
                         problem(describeFailure(err, openedThisAttempt, settings.mode), backoff)

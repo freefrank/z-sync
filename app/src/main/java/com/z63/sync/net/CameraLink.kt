@@ -122,6 +122,10 @@ class CameraLink(private val ctx: Context) {
         cont.invokeOnCancellation { }
     }
 
+    /** True when a VPN carries this app's traffic (Z Sync is not excluded from it). */
+    fun vpnApplies(): Boolean =
+        cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+
     /** What decides whether our sockets may use [n]: its capabilities and any VPN. */
     fun describe(n: Network): String {
         @Suppress("DEPRECATION")

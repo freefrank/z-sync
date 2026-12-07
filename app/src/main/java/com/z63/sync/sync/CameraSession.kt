@@ -243,7 +243,7 @@ class CameraSession private constructor(
             port: Int = Ptp.PTPIP_PORT,
         ): CameraSession {
             var last: Throwable? = null
-            repeat(attempts) { i ->
+            for (i in 0 until attempts) {
                 if (i > 0) delay(600L * i)
                 val c = PtpIpClient(host, port, guid = guid, friendlyName = name, socketFactory = factory)
                 c.onEvent = onEvent
@@ -275,6 +275,8 @@ class CameraSession private constructor(
                             "${e.javaClass.simpleName} ${e.message.orEmpty()}",
                     )
                     last = e
+                    // The phone refused the socket; trying again changes nothing.
+                    if (isRefusedByPhone(e)) break
                 }
             }
             throw last ?: IOException("连接失败")
