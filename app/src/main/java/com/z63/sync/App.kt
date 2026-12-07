@@ -24,9 +24,9 @@ class App : Application() {
     val bt: com.z63.sync.sync.BtTransfer by lazy {
         com.z63.sync.sync.BtTransfer(
             this, settings, history, writer, ble,
-            wifiBusy = { engine.state.value.connections > 0 },
+            wifiBusy = { engine.state.value.connections > 0 || engine.claimingWifi },
             onSaved = { engine.recordExternal(it) },
-        )
+        ).also { bt -> engine.onYieldToBluetooth = bt::nudge }
     }
 
     override fun onCreate() {

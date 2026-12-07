@@ -17,6 +17,7 @@ fun describeFailure(err: Throwable, opened: Boolean, mode: LinkMode): String {
     return when {
         err is InitFailException -> msg
         "空间不足" in msg -> msg
+        "EPERM" in msg -> "手机不让 Z Sync 使用相机 Wi-Fi。开着 VPN 或代理时，把 Z Sync 排除在外再试。"
         !opened && closedByCamera -> "找到了相机，但相机在建立连接时断开了。" + when (mode) {
             LinkMode.AP -> "请在相机上重新进入“连接智能设备 → Wi-Fi 连接”，或关掉相机 Wi-Fi 再打开。"
             LinkMode.STA -> "请确认相机选的是连接这台手机的网络配置，必要时在相机上重新连接。"

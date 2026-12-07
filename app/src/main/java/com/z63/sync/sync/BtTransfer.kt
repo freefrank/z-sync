@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -68,6 +69,10 @@ class BtTransfer(
     val status: StateFlow<Status> = _status
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** Cuts a back-off short: the camera was just seen off with pictures. */
+    private val kicks = Channel<Unit>(Channel.CONFLATED)
+
+    fun nudge() { kicks.trySend(Unit) }
     private var job: Job? = null
     private val session get() = ble.radioLock
     private val adapter: BluetoothAdapter? get() = ctx.getSystemService(BluetoothManager::class.java)?.adapter
@@ -137,7 +142,7 @@ class BtTransfer(
             idleRuns = if ((run.getOrNull() ?: 0) > 0) 0 else idleRuns + 1
             val wait = if (idleRuns == 0) 20_000L else minOf(20_000L shl minOf(idleRuns, 6), 15 * 60_000L)
             if (idleRuns > 0) LogBook.i("bt", "${wait / 1000} 秒后再看相机广播")
-            delay(wait)
+            withTimeoutOrNull(wait) { kicks.receive() }
         }
     }
 
@@ -147,6 +152,11 @@ class BtTransfer(
      */
     private suspend fun viaBle(adv: NikonBle.Advert): Int = session.withLock {
         val saved = ble.saved() ?: return@withLock 0
+        // The engine may have taken the same advert and asked for Wi-Fi meanwhile.
+        if (wifiBusy()) {
+            LogBook.i("bt", "Wi-Fi 正在连接相机，这次不用蓝牙接收")
+            return@withLock 0
+        }
         msg("正在通过蓝牙连接相机…")
         val ad = ble.wakeIfNeeded(adv)
         val dev = ble.classicDevice() ?: throw IOException("相机未与手机经典蓝牙绑定，请重新蓝牙配对")
@@ -158,7 +168,8 @@ class BtTransfer(
                 runCatching { link.write(NikonBle.CLIENT_DEVICE_NAME, NikonBle.padded("Android_${ble.clientName}", 32)) }
                 link.serviceRequests()
                 link.clearRequest(8)
-                runCatching { link.read(NikonBle.POWER_CONTROL) }
+                val power = runCatching { link.read(NikonBle.POWER_CONTROL).firstOrNull()?.toInt() }.getOrNull()
+                LogBook.i("bt", "相机电源状态 $power")
                 val cfg = link.connectionConfig()
                 // Read the feature bits live: a failed read at pairing would fix the wrong RFCOMM role.
                 val features = runCatching { NikonBle.le32(link.read(NikonBle.FEATURE)) }.getOrDefault(saved.features)

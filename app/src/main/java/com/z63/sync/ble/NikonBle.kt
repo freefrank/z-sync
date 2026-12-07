@@ -83,6 +83,12 @@ class NikonBle(private val ctx: Context) {
              * list), so only 0x02 means pictures are waiting; 0x01 says the camera is asleep or off.
              */
             fun offWithPictures(flags: Int) = flags and 0x03 == 0x03
+
+            /**
+             * A camera advertising 0x01 refuses GATT connections; one connect attempt wakes it and
+             * it advertises without 0x01 30–75 s later. Only then is connecting worth it.
+             */
+            fun connectable(flags: Int) = flags and 0x01 == 0
         }
     }
 
@@ -382,6 +388,11 @@ class NikonBle(private val ctx: Context) {
         error("unreachable")
     }
 
+    class NotAwake : java.io.IOException("相机没有从睡眠中醒来")
+
+    /** The camera is off and has pictures for Bluetooth receive. */
+    class OffWithPictures : java.io.IOException("相机已关机，照片经蓝牙接收")
+
     private class GattUnavailable(val detail: String, val timedOut: Boolean) : java.io.IOException("无法连接相机蓝牙服务")
 
     private suspend fun openOnce(device: BluetoothDevice): Link {
@@ -395,7 +406,7 @@ class NikonBle(private val ctx: Context) {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     g.discoverServices()
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                    if (!ready.isCompleted) why = "断开，状态 $status"
+                    if (!ready.isCompleted) why = if (status == GATT_CONNECTION_TIMEOUT) "超时，状态 $status" else "断开，状态 $status"
                     ready.complete(false)
                     gone.complete(Unit)
                     ops.trySend(-1 to null)
@@ -441,7 +452,7 @@ class NikonBle(private val ctx: Context) {
         if (!ok) {
             runCatching { g.disconnect() }
             runCatching { g.close() }
-            throw GattUnavailable(why, timedOut = why == "超时")
+            throw GattUnavailable(why, timedOut = why.startsWith("超时"))
         }
         val link = Link(g, ops, notes, gone)
         try {
@@ -572,27 +583,33 @@ class NikonBle(private val ctx: Context) {
         }
     }
 
-    /** A deep-sleeping camera without quick wake needs a short connect to wake up first. */
+    /**
+     * A camera advertising deep sleep (0x01) refuses connections. One connect attempt wakes it;
+     * then wait for an advert without 0x01. Quick wake (0x08) is set on every advert seen so far
+     * and does not make a sleeping camera connectable.
+     */
     suspend fun wakeIfNeeded(ad: Advert): Advert {
-        if (!ad.deepSleep || ad.quickWake) return ad
-        LogBook.i("ble", "相机在深度睡眠，先唤醒")
-        val woke = CompletableDeferred<Unit>()
+        if (Advert.connectable(ad.flags)) return ad
+        LogBook.i("ble", "相机在睡眠（0x%02X），先唤醒".format(ad.flags))
+        val touched = CompletableDeferred<Unit>()
         val g = ad.device.connectGatt(ctx, false, object : BluetoothGattCallback() {
             override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-                if (newState == BluetoothProfile.STATE_CONNECTED) woke.complete(Unit)
+                touched.complete(Unit)
             }
         }, BluetoothDevice.TRANSPORT_LE)
-        withTimeoutOrNull(15_000) { woke.await() }
-        delay(50)
+        withTimeoutOrNull(12_000) { touched.await() }
         runCatching { g.disconnect(); g.close() }
-        return findSaved(30_000) ?: ad
+        val awake = scanOnce(WAKE_WAIT_MS, lowPower = false) { isOurs(it) && Advert.connectable(it.flags) }
+            ?: throw NotAwake()
+        LogBook.i("ble", "相机已醒（0x%02X）".format(awake.flags))
+        return awake
     }
 
     /**
      * Asks the saved camera to turn its Wi-Fi access point on and returns the credentials
      * (decrypted with the session key). The camera has to be on or in standby nearby.
      */
-    suspend fun openWifi(found: Advert): WifiCredentials = radioLock.withLock {
+    suspend fun openWifi(found: Advert, yieldIfOff: Boolean = false): WifiCredentials = radioLock.withLock {
         saved() ?: throw java.io.IOException("请先在设置里完成蓝牙配对")
         val ad = wakeIfNeeded(found)
         open(ad.device).use { link ->
@@ -600,6 +617,9 @@ class NikonBle(private val ctx: Context) {
             val cp = link.serviceRequests()
             if ((cp ushr 8) and 0xF != 0) link.clearRequest(8)
             val power = runCatching { link.read(POWER_CONTROL).firstOrNull()?.toInt() ?: -1 }.getOrDefault(-1)
+            // Power 3 was read from a camera in use, 2 from one just switched off. Off with pictures
+            // waiting: Bluetooth receive goes first.
+            if (yieldIfOff && ad.autoTransfer && power == 2) throw OffWithPictures()
             val cfg = link.connectionConfig()
             val wifi = cfg.wifi ?: throw java.io.IOException("相机未提供 Wi-Fi 配置（确认相机支持连接智能设备的 Wi-Fi）")
             link.establish(0x01)
@@ -611,6 +631,9 @@ class NikonBle(private val ctx: Context) {
     companion object {
         private const val PACE_MS = 500L
         private const val CONNECT_TRIES = 3
+        /** BluetoothGatt.GATT_CONNECTION_TIMEOUT (API 35). */
+        private const val GATT_CONNECTION_TIMEOUT = 0x93
+        private const val WAKE_WAIT_MS = 100_000L
         private const val BASE = "-3dd4-4255-8d62-6dc7b9bd5561"
         private fun nikon(short: String): UUID = UUID.fromString("0000$short$BASE")
 
